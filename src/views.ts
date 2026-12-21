@@ -1,0 +1,736 @@
+function esc(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function renderLandingHtml(): string {
+  return `<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wiscomex Klok</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f1f5f9; color: #0f172a; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; }
+    .card { background: #fff; border-radius: 16px; padding: 32px; max-width: 420px; width: 100%; box-shadow: 0 10px 30px rgba(15,23,42,0.08); text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 24px; color: #0f291e; }
+    p { color: #475569; line-height: 1.5; margin: 0; font-size: 15px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Wiscomex Klok</h1>
+    <p>Open je persoonlijke inkloklink (van je bureaublad, bookmarkbalk of telefoon-beginscherm) om direct in of uit te klokken.</p>
+  </div>
+</body>
+</html>`;
+}
+
+export function renderClockHtml(opts: { employeeName: string; token: string }): string {
+  const safeName = esc(opts.employeeName);
+  const safeToken = esc(opts.token);
+
+  return `<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Wiscomex Klok — ${safeName}</title>
+  <meta name="theme-color" content="#0f291e" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Klok ${safeName}" />
+  <link rel="manifest" href="/u/${safeToken}/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --card: #ffffff;
+      --ink: #0f172a;
+      --muted: #64748b;
+      --brand: #0f291e;
+      --green: #16a34a;
+      --green-dark: #15803d;
+      --red: #dc2626;
+      --red-dark: #b91c1c;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 520px; margin: 0 auto; padding: 16px 16px 40px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--brand); }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    .user-pill {
+      background: #dcfce7; color: #166534; font-weight: 700; font-size: 14px;
+      padding: 6px 12px; border-radius: 999px;
+    }
+    .card {
+      background: var(--card); border-radius: 16px; padding: 20px;
+      box-shadow: 0 4px 16px rgba(15,23,42,0.06); margin-bottom: 14px;
+      border: 1px solid var(--border);
+    }
+    .status-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 13px; font-weight: 700; padding: 5px 10px; border-radius: 999px;
+    }
+    .badge.open { background: #dcfce7; color: #166534; }
+    .badge.done { background: #e0f2fe; color: #075985; }
+    .badge.idle { background: #fef3c7; color: #92400e; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    .today-date { font-size: 13px; color: var(--muted); }
+    .timer {
+      font-size: 46px; font-weight: 800; letter-spacing: -1px; line-height: 1.1;
+      margin: 8px 0 4px; font-variant-numeric: tabular-nums;
+    }
+    .subinfo { font-size: 14px; color: var(--muted); margin-bottom: 18px; min-height: 20px; }
+    .btn-main {
+      width: 100%; border: 0; border-radius: 14px; padding: 18px 20px;
+      font-size: 19px; font-weight: 800; color: #fff; cursor: pointer;
+      transition: transform 0.06s ease, opacity 0.15s ease;
+    }
+    .btn-main:active { transform: scale(0.985); }
+    .btn-main:disabled { opacity: 0.6; cursor: wait; }
+    .btn-in { background: var(--green); }
+    .btn-in:hover { background: var(--green-dark); }
+    .btn-out { background: var(--red); }
+    .btn-out:hover { background: var(--red-dark); }
+    .btn-secondary {
+      background: #f8fafc; color: var(--ink); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px 14px; font-size: 14px; font-weight: 600;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn-secondary:hover { background: #f1f5f9; }
+    .warn-box {
+      background: #fef2f2; border: 1px solid #fecaca; border-radius: 12px;
+      padding: 14px; margin-bottom: 14px; color: #991b1b; font-size: 14px;
+    }
+    .warn-form { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+    .warn-form input {
+      padding: 8px 10px; border-radius: 8px; border: 1px solid #fca5a5; font-size: 14px; width: 110px;
+    }
+    h2 { margin: 0 0 12px; font-size: 15px; color: #334155; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 4px; border-bottom: 1px solid var(--border); }
+    td { padding: 8px 4px; border-bottom: 1px solid #f1f5f9; font-variant-numeric: tabular-nums; }
+    tr.empty td { color: #94a3b8; }
+    tr.incomplete td { color: #b91c1c; font-weight: 600; }
+    .num { text-align: right; }
+    .week-footer {
+      display: flex; justify-content: space-between; margin-top: 12px; padding-top: 10px;
+      border-top: 1px solid var(--border); font-size: 14px; font-weight: 700;
+    }
+    .tools-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+    .hint { font-size: 12.5px; color: var(--muted); margin-top: 10px; line-height: 1.45; }
+    .toast {
+      position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+      background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 999px;
+      font-size: 14px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s;
+      z-index: 99;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <img src="/icon.svg" alt="" />
+        <span>Wiscomex Klok</span>
+      </div>
+      <div class="user-pill">${safeName}</div>
+    </header>
+
+    <div id="incompleteArea"></div>
+
+    <section class="card">
+      <div class="status-row">
+        <span id="statusBadge" class="badge idle"><span class="dot"></span>Laden...</span>
+        <span id="todayDate" class="today-date"></span>
+      </div>
+      <div id="timerDisplay" class="timer">0:00</div>
+      <div id="subInfo" class="subinfo">Status ophalen...</div>
+      <button id="mainBtn" class="btn-main btn-in" disabled>Laden...</button>
+      <div id="extraAction" style="margin-top:10px; text-align:center;"></div>
+    </section>
+
+    <section class="card">
+      <h2 id="weekTitle">Deze week</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Dag</th>
+            <th>In</th>
+            <th>Uit</th>
+            <th class="num">Pauze</th>
+            <th class="num">Netto</th>
+          </tr>
+        </thead>
+        <tbody id="weekBody"></tbody>
+      </table>
+      <div class="week-footer">
+        <span id="weekTotal">Totaal: 0:00</span>
+        <span id="weekNorm" style="color:#64748b; font-weight:600;">Norm: 40:00</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Melding om 08:00 &amp; Snelkoppeling</h2>
+      <div class="tools-grid">
+        <button id="pushBtn" class="btn-secondary" type="button">Melding om 08:00 aanzetten</button>
+        <button id="pushTestBtn" class="btn-secondary" type="button" style="display:none;">Test melding nu</button>
+        <a class="btn-secondary" href="/u/${safeToken}/install-windows.cmd" download>Windows-knop (Bureaublad + Opstart)</a>
+      </div>
+      <div id="pushHint" class="hint">
+        <strong>Telefoon:</strong> zet deze pagina op je beginscherm (iPhone: Deel → Zet op beginscherm), open hem vanaf daar en zet de melding aan. Klikken op de 08:00-melding opent direct dit scherm.<br />
+        <strong>Werk-pc:</strong> zet in je bookmarkbalk (Ctrl+D) of klik op <em>Windows-knop</em> voor een bureaubladknop + automatische pop-up bij opstarten.
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const TOKEN = ${JSON.stringify(opts.token)};
+    let appState = null;
+    let clockInMs = null;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    function fmtMin(m) {
+      const sign = m < 0 ? '-' : '';
+      const abs = Math.abs(Math.round(m));
+      const h = Math.floor(abs / 60);
+      const min = abs % 60;
+      return sign + h + ':' + String(min).padStart(2, '0');
+    }
+
+    function urlBase64ToUint8Array(base64String) {
+      const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+      const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+      const rawData = atob(base64);
+      return Uint8Array.from([...rawData].map((c) => c.charCodeAt(0)));
+    }
+
+    function renderLiveTimer() {
+      if (!appState) return;
+      if (appState.status === 'CLOCKED_IN' && clockInMs) {
+        const elapsedMin = Math.max(0, Math.floor((Date.now() - clockInMs) / 60000));
+        const threshold = appState.employee.breakThresholdMin;
+        const brkDur = appState.employee.breakDurationMin;
+        const brk = elapsedMin > threshold ? Math.min(elapsedMin, brkDur) : 0;
+        const net = Math.max(0, elapsedMin - brk);
+        document.getElementById('timerDisplay').textContent = fmtMin(net);
+        document.getElementById('subInfo').textContent = brk > 0
+          ? 'Ingeklokt sinds ' + appState.today.clockInLabel + ' • bruto ' + fmtMin(elapsedMin) + ' − ' + brk + ' min pauze'
+          : 'Ingeklokt sinds ' + appState.today.clockInLabel + ' • (na 5u30 gaat ' + brkDur + ' min pauze er automatisch af)';
+      }
+    }
+
+    function renderState(data) {
+      appState = data;
+      document.getElementById('todayDate').textContent = data.todayLabel;
+
+      const badge = document.getElementById('statusBadge');
+      const timer = document.getElementById('timerDisplay');
+      const sub = document.getElementById('subInfo');
+      const btn = document.getElementById('mainBtn');
+      const extra = document.getElementById('extraAction');
+      extra.innerHTML = '';
+
+      btn.disabled = false;
+
+      if (data.status === 'CLOCKED_IN') {
+        clockInMs = Date.parse(data.openEntry.clock_in_at);
+        badge.className = 'badge open';
+        badge.innerHTML = '<span class="dot"></span>Ingeklokt';
+        btn.className = 'btn-main btn-out';
+        btn.textContent = 'UITKLOKKEN';
+        btn.onclick = doClockOut;
+        renderLiveTimer();
+      } else if (data.status === 'CLOCKED_OUT') {
+        clockInMs = null;
+        badge.className = 'badge done';
+        badge.innerHTML = '<span class="dot"></span>Uitgeklokt';
+        timer.textContent = fmtMin(data.today.netMinutes);
+        sub.textContent = data.today.clockInLabel + ' – ' + data.today.clockOutLabel +
+          ' • bruto ' + fmtMin(data.today.grossMinutes) + ' − ' + data.today.breakMinutes + ' min pauze';
+        btn.className = 'btn-main btn-in';
+        btn.textContent = 'OPNIEUW INKLOKKEN';
+        btn.onclick = doClockIn;
+      } else {
+        clockInMs = null;
+        badge.className = 'badge idle';
+        badge.innerHTML = '<span class="dot"></span>Nog niet ingeklokt';
+        timer.textContent = '0:00';
+        sub.textContent = 'Klik hieronder om je werkdag te starten.';
+        btn.className = 'btn-main btn-in';
+        btn.textContent = 'INKLOKKEN';
+        btn.onclick = doClockIn;
+      }
+
+      // Incomplete entries banner (safe DOM)
+      const incArea = document.getElementById('incompleteArea');
+      incArea.replaceChildren();
+      if (data.incompleteEntries && data.incompleteEntries.length > 0) {
+        for (const inc of data.incompleteEntries) {
+          const box = document.createElement('div');
+          box.className = 'warn-box';
+          const strong = document.createElement('strong');
+          strong.textContent = 'Vergeten uit te klokken op ' + inc.workDate;
+          box.appendChild(strong);
+          box.appendChild(document.createTextNode(' (ingeklokt om ' + (inc.clockInLabel || '?') + '). Vul je eindtijd in:'));
+
+          const form = document.createElement('div');
+          form.className = 'warn-form';
+          const inp = document.createElement('input');
+          inp.type = 'time';
+          inp.value = '17:00';
+          const saveBtn = document.createElement('button');
+          saveBtn.className = 'btn-secondary';
+          saveBtn.type = 'button';
+          saveBtn.textContent = 'Opslaan';
+          saveBtn.addEventListener('click', () => fixIncomplete(inc.id, inp.value));
+          form.appendChild(inp);
+          form.appendChild(saveBtn);
+          box.appendChild(form);
+          incArea.appendChild(box);
+        }
+      }
+
+      // Week table (safe DOM)
+      document.getElementById('weekTitle').textContent = 'Week ' + data.week.isoWeek + ' (' + data.week.startDate + ' t/m ' + data.week.endDate + ')';
+      const tbody = document.getElementById('weekBody');
+      tbody.replaceChildren();
+      for (const r of data.week.rows) {
+        const tr = document.createElement('tr');
+        if (r.status === 'EMPTY') tr.className = 'empty';
+        if (r.status === 'INCOMPLETE') tr.className = 'incomplete';
+
+        const cells = r.status === 'EMPTY'
+          ? [r.dayLabel + ' ' + r.dateLabel, '—', '—', '—', '—']
+          : r.status === 'INCOMPLETE'
+            ? [r.dayLabel + ' ' + r.dateLabel, r.clockInLabel || '—', '?', '—', 'onvolledig']
+            : [r.dayLabel + ' ' + r.dateLabel, r.clockInLabel || '—', r.clockOutLabel || 'bezig', r.status === 'COMPLETED' ? (r.breakMinutes + 'm') : '—', r.status === 'COMPLETED' ? fmtMin(r.netMinutes) : 'bezig'];
+
+        cells.forEach((val, idx) => {
+          const td = document.createElement('td');
+          if (idx >= 3) td.className = 'num';
+          if (idx === 4 && r.status === 'COMPLETED') {
+            const b = document.createElement('strong');
+            b.textContent = val;
+            td.appendChild(b);
+          } else {
+            td.textContent = val;
+          }
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      }
+
+      document.getElementById('weekTotal').textContent = 'Netto: ' + fmtMin(data.week.totalNetMinutes);
+      const saldoSign = data.week.saldoMinutes >= 0 ? '+' : '';
+      document.getElementById('weekNorm').textContent = 'Norm ' + fmtMin(data.week.contractMinutes) + ' (' + saldoSign + fmtMin(data.week.saldoMinutes) + ')';
+
+      updateLocalPushStatus();
+    }
+
+    let swRegPromise = ('serviceWorker' in navigator)
+      ? navigator.serviceWorker.register('/sw.js').catch(() => null)
+      : Promise.resolve(null);
+
+    async function updateLocalPushStatus() {
+      const pushBtn = document.getElementById('pushBtn');
+      const pushTestBtn = document.getElementById('pushTestBtn');
+      let localActive = false;
+      try {
+        const reg = await swRegPromise;
+        if (reg && reg.pushManager) {
+          const sub = await reg.pushManager.getSubscription();
+          if (sub && appState && Array.isArray(appState.registeredPushEndpoints)) {
+            localActive = appState.registeredPushEndpoints.includes(sub.endpoint);
+          } else if (sub) {
+            localActive = true;
+          }
+        }
+      } catch {}
+      if (localActive) {
+        pushBtn.textContent = 'Melding op dit apparaat staat aan ✓';
+        pushTestBtn.style.display = 'inline-flex';
+      } else {
+        pushBtn.textContent = 'Melding om 08:00 aanzetten';
+        pushTestBtn.style.display = 'none';
+      }
+    }
+
+    async function loadState() {
+      const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/state', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      renderState(data);
+    }
+
+    async function doClockIn() {
+      const btn = document.getElementById('mainBtn');
+      btn.disabled = true;
+      const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/clock-in', { method: 'POST' });
+      if (res.ok) {
+        showToast('Ingeklokt!');
+        await loadState();
+      } else {
+        btn.disabled = false;
+        showToast('Fout bij inklokken');
+      }
+    }
+
+    async function doClockOut() {
+      const btn = document.getElementById('mainBtn');
+      btn.disabled = true;
+      const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/clock-out', { method: 'POST' });
+      if (res.ok) {
+        showToast('Uitgeklokt!');
+        await loadState();
+      } else {
+        btn.disabled = false;
+        showToast('Fout bij uitklokken');
+      }
+    }
+
+    async function fixIncomplete(entryId, clockOutHHMM) {
+      const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/fix-incomplete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entryId, clockOutHHMM }),
+      });
+      if (res.ok) {
+        showToast('Uitkloktijd opgeslagen');
+        await loadState();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || 'Kon tijd niet opslaan');
+      }
+    }
+
+    async function enablePush() {
+      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+        showToast('Zet op iPhone eerst via Deel → Zet op beginscherm');
+        return;
+      }
+      try {
+        // Call requestPermission immediately inside user gesture (required on iOS Safari)
+        const perm = await Notification.requestPermission();
+        if (perm !== 'granted') {
+          showToast('Meldingen niet toegestaan');
+          return;
+        }
+        const reg = (await swRegPromise) || (await navigator.serviceWorker.register('/sw.js'));
+        await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(appState.vapidPublicKey),
+        });
+        const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/push/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(sub.toJSON()),
+        });
+        if (res.ok) {
+          showToast('Melding om 08:00 staat aan!');
+          await loadState();
+        } else {
+          showToast('Kon melding niet opslaan');
+        }
+      } catch (e) {
+        showToast('Melding aanzetten mislukt (HTTPS + Beginscherm vereist)');
+      }
+    }
+
+    async function testPush() {
+      const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/push/test', { method: 'POST' });
+      if (res.ok) showToast('Testmelding verstuurd!');
+      else showToast('Geen actieve melding gevonden');
+    }
+
+    document.getElementById('pushBtn').addEventListener('click', enablePush);
+    document.getElementById('pushTestBtn').addEventListener('click', testPush);
+
+    loadState();
+    setInterval(renderLiveTimer, 15000);
+    setInterval(loadState, 30000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadState(); });
+    window.addEventListener('focus', loadState);
+  </script>
+</body>
+</html>`;
+}
+
+export function renderAdminHtml(opts: { adminToken: string; currentMonth: string }): string {
+  const safeToken = esc(opts.adminToken);
+  const safeMonth = esc(opts.currentMonth);
+
+  return `<!doctype html>
+<html lang="nl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wiscomex Klok — Beheer</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f1f5f9; color: #0f172a; }
+    .wrap { max-width: 900px; margin: 0 auto; padding: 24px 16px 48px; }
+    h1 { margin: 0 0 18px; font-size: 24px; color: #0f291e; }
+    h2 { margin: 0 0 12px; font-size: 16px; color: #334155; }
+    .card { background: #fff; border-radius: 14px; padding: 20px; border: 1px solid #e2e8f0; margin-bottom: 16px; box-shadow: 0 2px 10px rgba(15,23,42,0.04); }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th { text-align: left; font-size: 12px; color: #64748b; border-bottom: 1px solid #e2e8f0; padding: 8px 6px; }
+    td { padding: 10px 6px; border-bottom: 1px solid #f1f5f9; vertical-align: middle; }
+    .btn { background: #0f291e; color: #fff; border: 0; border-radius: 8px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; text-decoration: none; display: inline-block; }
+    .btn.sec { background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type="text"], input[type="email"], input[type="number"], input[type="month"] {
+      padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px;
+    }
+    .pill { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+    .pill.in { background: #dcfce7; color: #166534; }
+    .pill.out { background: #e0f2fe; color: #075985; }
+    .pill.none { background: #f1f5f9; color: #64748b; }
+    .msg { font-size: 13px; color: #166534; font-weight: 600; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Wiscomex Klok — Beheer &amp; Overzicht</h1>
+
+    <section class="card">
+      <h2>Medewerkers &amp; Persoonlijke Links</h2>
+      <p style="font-size:13.5px; color:#475569; margin-top:0;">Stuur elke medewerker zijn eigen link. Geen login nodig — elke link opent direct de juiste persoon.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Naam</th>
+            <th>Vandaag</th>
+            <th>Deze week</th>
+            <th>08:00 Melding</th>
+            <th>Persoonlijke link</th>
+          </tr>
+        </thead>
+        <tbody id="empBody"></tbody>
+      </table>
+
+      <form id="addEmpForm" class="row" style="margin-top:16px;">
+        <input type="text" id="newName" placeholder="Naam nieuwe medewerker" required />
+        <input type="number" id="newHours" value="40" min="1" max="60" step="0.5" style="width:90px;" />
+        <button class="btn" type="submit">+ Medewerker toevoegen</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Maandoverzicht (PDF &amp; Mail naar Rinus)</h2>
+      <div class="row" style="margin-bottom:14px;">
+        <input type="month" id="reportMonth" value="${safeMonth}" />
+        <button class="btn sec" type="button" id="downloadPdfBtn">Download Maand-PDF</button>
+        <button class="btn" type="button" id="sendMonthBtn">Verstuur Maandmail nu</button>
+      </div>
+      <div class="row">
+        <input type="email" id="rinusEmail" placeholder="E-mailadres Rinus (bijv. rinus@wiscomex.nl)" style="min-width:260px;" />
+        <label style="font-size:14px; display:flex; align-items:center; gap:6px;">
+          <input type="checkbox" id="autoEmailToggle" />
+          Automatisch mailen op de 1e van de maand (07:00)
+        </label>
+        <button class="btn sec" type="button" id="saveSettingsBtn">Instellingen opslaan</button>
+      </div>
+      <div id="adminMsg" class="msg"></div>
+    </section>
+
+    <section class="card">
+      <h2>Laatste rapportages</h2>
+      <table>
+        <thead>
+          <tr><th>Periode</th><th>Status</th><th>Ontvanger</th><th>Verzonden</th></tr>
+        </thead>
+        <tbody id="runsBody"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <script>
+    const ADMIN_TOKEN = ${JSON.stringify(opts.adminToken)};
+
+    function fmtMin(m) {
+      const h = Math.floor(Math.abs(m) / 60);
+      const min = Math.abs(m) % 60;
+      return (m < 0 ? '-' : '') + h + ':' + String(min).padStart(2, '0');
+    }
+
+    function isSafeHttpUrl(url) {
+      try {
+        const u = new URL(url);
+        return u.protocol === 'http:' || u.protocol === 'https:';
+      } catch {
+        return false;
+      }
+    }
+
+    function copyLink(url) {
+      navigator.clipboard.writeText(url).then(() => {
+        document.getElementById('adminMsg').textContent = 'Link gekopieerd: ' + url;
+      }).catch(() => {
+        document.getElementById('adminMsg').textContent = 'Kopieer handmatig: ' + url;
+      });
+    }
+
+    async function loadOverview() {
+      const res = await fetch('/api/admin/' + encodeURIComponent(ADMIN_TOKEN) + '/overview', { cache: 'no-store' });
+      const data = await res.json();
+
+      document.getElementById('rinusEmail').value = data.settings.rinusEmail || '';
+      document.getElementById('autoEmailToggle').checked = Boolean(data.settings.autoEmailEnabled);
+
+      const empBody = document.getElementById('empBody');
+      empBody.replaceChildren();
+      for (const e of data.employees || []) {
+        const tr = document.createElement('tr');
+
+        const tdName = document.createElement('td');
+        const strong = document.createElement('strong');
+        strong.textContent = e.name;
+        tdName.appendChild(strong);
+        tr.appendChild(tdName);
+
+        const tdStatus = document.createElement('td');
+        const pill = document.createElement('span');
+        if (e.todayStatus === 'CLOCKED_IN') {
+          pill.className = 'pill in';
+          pill.textContent = 'Ingeklokt (' + (e.todayClockIn || '') + ')';
+        } else if (e.todayStatus === 'CLOCKED_OUT') {
+          pill.className = 'pill out';
+          pill.textContent = 'Uitgeklokt (' + fmtMin(e.todayNetMinutes) + ')';
+        } else {
+          pill.className = 'pill none';
+          pill.textContent = '—';
+        }
+        tdStatus.appendChild(pill);
+        tr.appendChild(tdStatus);
+
+        const tdWeek = document.createElement('td');
+        tdWeek.textContent = fmtMin(e.weekNetMinutes) + ' / ' + e.weeklyHours + 'u';
+        tr.appendChild(tdWeek);
+
+        const tdPush = document.createElement('td');
+        tdPush.textContent = e.pushCount > 0 ? 'Aan ✓' : 'Uit';
+        tr.appendChild(tdPush);
+
+        const tdActions = document.createElement('td');
+        tdActions.className = 'row';
+        if (isSafeHttpUrl(e.personalUrl)) {
+          const copyBtn = document.createElement('button');
+          copyBtn.className = 'btn sec';
+          copyBtn.type = 'button';
+          copyBtn.textContent = 'Kopieer link';
+          copyBtn.addEventListener('click', () => copyLink(e.personalUrl));
+          tdActions.appendChild(copyBtn);
+
+          const openLink = document.createElement('a');
+          openLink.className = 'btn sec';
+          openLink.href = e.personalUrl;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener noreferrer';
+          openLink.textContent = 'Open';
+          tdActions.appendChild(openLink);
+        }
+        tr.appendChild(tdActions);
+        empBody.appendChild(tr);
+      }
+
+      const runsBody = document.getElementById('runsBody');
+      runsBody.replaceChildren();
+      const runs = data.reportRuns || [];
+      if (runs.length === 0) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 4;
+        td.style.color = '#94a3b8';
+        td.textContent = 'Nog geen rapporten verstuurd.';
+        tr.appendChild(td);
+        runsBody.appendChild(tr);
+      } else {
+        for (const r of runs) {
+          const tr = document.createElement('tr');
+          for (const val of [r.period_type + ' ' + r.period_key, r.status, r.recipient, r.sent_at || r.last_error || '—']) {
+            const td = document.createElement('td');
+            td.textContent = String(val);
+            tr.appendChild(td);
+          }
+          runsBody.appendChild(tr);
+        }
+      }
+    }
+
+    document.getElementById('addEmpForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = document.getElementById('newName').value.trim();
+      const weeklyHours = Number(document.getElementById('newHours').value || 40);
+      if (!name) return;
+      await fetch('/api/admin/' + encodeURIComponent(ADMIN_TOKEN) + '/employees', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, weeklyHours }),
+      });
+      document.getElementById('newName').value = '';
+      await loadOverview();
+    });
+
+    document.getElementById('downloadPdfBtn').addEventListener('click', () => {
+      const m = document.getElementById('reportMonth').value;
+      window.location.href = '/api/admin/' + encodeURIComponent(ADMIN_TOKEN) + '/report/month/' + encodeURIComponent(m) + '.pdf';
+    });
+
+    document.getElementById('sendMonthBtn').addEventListener('click', async () => {
+      const m = document.getElementById('reportMonth').value;
+      const res = await fetch('/api/admin/' + encodeURIComponent(ADMIN_TOKEN) + '/report/month/' + encodeURIComponent(m) + '/send', { method: 'POST' });
+      const data = await res.json();
+      document.getElementById('adminMsg').textContent = data.ok
+        ? 'Maandoverzicht verstuurd / opgeslagen in outbox!'
+        : ('Fout: ' + (data.error || 'onbekend'));
+      await loadOverview();
+    });
+
+    document.getElementById('saveSettingsBtn').addEventListener('click', async () => {
+      const rinusEmail = document.getElementById('rinusEmail').value.trim();
+      const autoEmailEnabled = document.getElementById('autoEmailToggle').checked;
+      await fetch('/api/admin/' + encodeURIComponent(ADMIN_TOKEN) + '/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rinusEmail, autoEmailEnabled }),
+      });
+      document.getElementById('adminMsg').textContent = 'Instellingen opgeslagen.';
+      await loadOverview();
+    });
+
+    loadOverview();
+  </script>
+</body>
+</html>`;
+}

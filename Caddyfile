@@ -1,0 +1,3 @@
+klok.wiscomex.nl {
+    reverse_proxy klok:3080
+}
