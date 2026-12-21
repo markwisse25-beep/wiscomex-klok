@@ -31,16 +31,18 @@ interface Ctx {
   adminToken: string;
 }
 
-/** Volledig geïsoleerde omgeving: eigen tijdelijke map, geen SMTP, geen .env-invloed. */
-function setup(overrides: Partial<AppConfig> = {}): Ctx {
+async function setup(overrides: Partial<AppConfig> = {}): Promise<Ctx> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'klok-test-'));
   const config = loadConfig({
     port: 3080,
     publicBaseUrl: 'http://localhost:3080',
     timezone: TZ,
     dbPath: path.join(dir, 'klok.db'),
+    tursoUrl: '',
+    tursoAuthToken: '',
     outboxDir: path.join(dir, 'outbox'),
     adminToken: 'admin-test',
+    cronSecret: '',
     seedEmployees: [
       { name: 'Mark', email: '' },
       { name: 'Andries', email: '' },
@@ -58,8 +60,8 @@ function setup(overrides: Partial<AppConfig> = {}): Ctx {
     ...overrides,
   });
   const db = new KlokDb(config.dbPath, config.timezone);
-  const { adminToken } = db.initDefaults(config);
-  const [mark, andries] = db.listEmployees(true);
+  const { adminToken } = await db.initDefaults(config);
+  const [mark, andries] = await db.listEmployees(true);
   return { dir, config, db, mark, andries, adminToken };
 }
 
@@ -93,14 +95,15 @@ class FakeMailer extends MailerService {
   }
 }
 
-function scheduling(ctx: Ctx) {
+async function scheduling(ctx: Ctx) {
   const push = new FakePush(ctx.db, ctx.config);
+  await push.init();
   const mailer = new FakeMailer(ctx.config);
   const scheduler = new SchedulerService(ctx.db, ctx.config, push, mailer);
   return { push, mailer, scheduler };
 }
 
-function addDay(db: KlokDb, userId: number, date: string, from: string, to: string, offset = '+01:00') {
+async function addDay(db: KlokDb, userId: number, date: string, from: string, to: string, offset = '+01:00') {
   return db.insertCompletedEntryForTest({
     userId,
     workDate: date,
@@ -114,12 +117,14 @@ const weekOpts = { tz: TZ, weeklyContractHours: 40 };
 // ---------------------------------------------------------------------------
 describe('1-2. Rekenregels dienst en automatische pauze', () => {
   let ctx: Ctx;
-  beforeEach(() => (ctx = setup()));
+  beforeEach(async () => {
+    ctx = await setup();
+  });
   afterEach(() => teardown(ctx));
 
-  it('standaard dag 08:00–17:00 → 540 bruto, 60 pauze, 480 netto (8:00)', () => {
-    ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
-    const { entry, calc } = ctx.db.clockOut(ctx.mark.id, '2026-12-14T17:00:00+01:00');
+  it('standaard dag 08:00–17:00 → 540 bruto, 60 pauze, 480 netto (8:00)', async () => {
+    await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
+    const { entry, calc } = await ctx.db.clockOut(ctx.mark.id, '2026-12-14T17:00:00+01:00');
     assert.deepEqual(calc, { grossMinutes: 540, breakMinutes: 60, netMinutes: 480 });
     assert.equal(entry?.status, 'COMPLETED');
     assert.equal(entry?.break_minutes, 60);
@@ -127,9 +132,9 @@ describe('1-2. Rekenregels dienst en automatische pauze', () => {
     assert.equal(formatMinutes(calc!.netMinutes), '8:00');
   });
 
-  it('korte dienst 08:00–12:00 → 0 pauze, 240 netto', () => {
-    ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
-    const { calc } = ctx.db.clockOut(ctx.mark.id, '2026-12-14T12:00:00+01:00');
+  it('korte dienst 08:00–12:00 → 0 pauze, 240 netto', async () => {
+    await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
+    const { calc } = await ctx.db.clockOut(ctx.mark.id, '2026-12-14T12:00:00+01:00');
     assert.deepEqual(calc, { grossMinutes: 240, breakMinutes: 0, netMinutes: 240 });
   });
 
@@ -147,55 +152,57 @@ describe('1-2. Rekenregels dienst en automatische pauze', () => {
     assert.deepEqual(calcShiftMinutes(b, a), { grossMinutes: 0, breakMinutes: 0, netMinutes: 0 });
   });
 
-  it('dubbel inklokken geeft bestaande dienst terug; uitklokken zonder dienst doet niets', () => {
-    const first = ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
-    const second = ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:30:00+01:00');
+  it('dubbel inklokken geeft bestaande dienst terug; uitklokken zonder dienst doet niets', async () => {
+    const first = await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
+    const second = await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:30:00+01:00');
     assert.equal(second.alreadyOpen, true);
     assert.equal(second.entry.id, first.entry.id);
-    assert.equal(ctx.db.clockOut(ctx.andries.id, '2026-12-14T17:00:00+01:00').entry, null);
+    assert.equal((await ctx.db.clockOut(ctx.andries.id, '2026-12-14T17:00:00+01:00')).entry, null);
   });
 });
 
 // ---------------------------------------------------------------------------
 describe('3. Zomer-/wintertijd (Europe/Amsterdam, 2026)', () => {
   let ctx: Ctx;
-  beforeEach(() => (ctx = setup()));
+  beforeEach(async () => {
+    ctx = await setup();
+  });
   afterEach(() => teardown(ctx));
 
-  it('29 maart: 01:00 → 04:00 wandklok = 120 echte minuten', () => {
-    ctx.db.clockIn(ctx.mark.id, '2026-03-29T00:00:00Z'); // 01:00 CET
-    const { calc, entry } = ctx.db.clockOut(ctx.mark.id, '2026-03-29T02:00:00Z'); // 04:00 CEST
+  it('29 maart: 01:00 → 04:00 wandklok = 120 echte minuten', async () => {
+    await ctx.db.clockIn(ctx.mark.id, '2026-03-29T00:00:00Z');
+    const { calc, entry } = await ctx.db.clockOut(ctx.mark.id, '2026-03-29T02:00:00Z');
     assert.equal(calc?.grossMinutes, 120);
     assert.match(entry!.clock_in_at, /T01:00.*\+01:00$/);
     assert.match(entry!.clock_out_at!, /T04:00.*\+02:00$/);
   });
 
-  it('25 oktober: 01:00 → 04:00 wandklok = 240 echte minuten', () => {
-    ctx.db.clockIn(ctx.mark.id, '2026-10-24T23:00:00Z'); // 01:00 CEST
-    const { calc, entry } = ctx.db.clockOut(ctx.mark.id, '2026-10-25T03:00:00Z'); // 04:00 CET
+  it('25 oktober: 01:00 → 04:00 wandklok = 240 echte minuten', async () => {
+    await ctx.db.clockIn(ctx.mark.id, '2026-10-24T23:00:00Z');
+    const { calc, entry } = await ctx.db.clockOut(ctx.mark.id, '2026-10-25T03:00:00Z');
     assert.equal(calc?.grossMinutes, 240);
     assert.match(entry!.clock_in_at, /T01:00.*\+02:00$/);
     assert.match(entry!.clock_out_at!, /T04:00.*\+01:00$/);
   });
 
-  it('fixIncompleteEntry op de omschakeldag rekent met de juiste offset', () => {
-    const spring = ctx.db.clockIn(ctx.mark.id, '2026-03-29T00:30:00+01:00').entry;
-    ctx.db.sweepStaleEntries('2026-03-30T08:00:00+02:00');
-    const fixed = ctx.db.fixIncompleteEntry(ctx.mark.id, spring.id, '08:00');
+  it('fixIncompleteEntry op de omschakeldag rekent met de juiste offset', async () => {
+    const spring = (await ctx.db.clockIn(ctx.mark.id, '2026-03-29T00:30:00+01:00')).entry;
+    await ctx.db.sweepStaleEntries('2026-03-30T08:00:00+02:00');
+    const fixed = await ctx.db.fixIncompleteEntry(ctx.mark.id, spring.id, '08:00');
     assert.equal(calcShiftMinutes(fixed.clock_in_at, fixed.clock_out_at!).grossMinutes, 390);
 
-    const autumn = ctx.db.clockIn(ctx.mark.id, '2026-10-25T00:30:00+02:00').entry;
-    ctx.db.sweepStaleEntries('2026-10-26T08:00:00+01:00');
-    const fixed2 = ctx.db.fixIncompleteEntry(ctx.mark.id, autumn.id, '08:00');
+    const autumn = (await ctx.db.clockIn(ctx.mark.id, '2026-10-25T00:30:00+02:00')).entry;
+    await ctx.db.sweepStaleEntries('2026-10-26T08:00:00+01:00');
+    const fixed2 = await ctx.db.fixIncompleteEntry(ctx.mark.id, autumn.id, '08:00');
     assert.equal(calcShiftMinutes(fixed2.clock_in_at, fixed2.clock_out_at!).grossMinutes, 510);
   });
 
-  it('werkweek na omschakeling telt 5 × 8:00 (UTC-invoer)', () => {
+  it('werkweek na omschakeling telt 5 × 8:00 (UTC-invoer)', async () => {
     for (const d of ['26', '27', '28', '29', '30']) {
-      ctx.db.clockIn(ctx.mark.id, `2026-10-${d}T07:00:00Z`);
-      ctx.db.clockOut(ctx.mark.id, `2026-10-${d}T16:00:00Z`);
+      await ctx.db.clockIn(ctx.mark.id, `2026-10-${d}T07:00:00Z`);
+      await ctx.db.clockOut(ctx.mark.id, `2026-10-${d}T16:00:00Z`);
     }
-    const entries = ctx.db.getEntriesForRange(ctx.mark.id, '2026-10-26', '2026-11-01');
+    const entries = await ctx.db.getEntriesForRange(ctx.mark.id, '2026-10-26', '2026-11-01');
     const week = buildWeekSummary(entries, 2026, 44, weekOpts);
     assert.equal(week.totalNetMinutes, 2400);
     assert.equal(week.rows[0].clockInLabel, '08:00');
@@ -205,103 +212,117 @@ describe('3. Zomer-/wintertijd (Europe/Amsterdam, 2026)', () => {
 // ---------------------------------------------------------------------------
 describe('4. Vergeten uit te klokken', () => {
   let ctx: Ctx;
-  beforeEach(() => (ctx = setup()));
+  beforeEach(async () => {
+    ctx = await setup();
+  });
   afterEach(() => teardown(ctx));
 
-  const statusOf = (id: number) => ctx.db.getEntriesForRange(ctx.mark.id, '2026-01-01', '2026-12-31').find((e) => e.id === id)!.status;
+  const statusOf = async (id: number) =>
+    (await ctx.db.getEntriesForRange(ctx.mark.id, '2026-01-01', '2026-12-31')).find((e) => e.id === id)!.status;
 
-  it('open van gisteren → INCOMPLETE, idempotent', () => {
-    const { entry } = ctx.db.clockIn(ctx.mark.id, '2026-12-14T16:00:00+01:00');
-    assert.equal(ctx.db.sweepStaleEntries('2026-12-15T00:01:00+01:00'), 1);
-    assert.equal(statusOf(entry.id), 'INCOMPLETE');
-    assert.equal(ctx.db.getOpenEntry(ctx.mark.id), null);
-    assert.equal(ctx.db.sweepStaleEntries('2026-12-15T00:02:00+01:00'), 0);
+  it('open van gisteren → INCOMPLETE, idempotent', async () => {
+    const { entry } = await ctx.db.clockIn(ctx.mark.id, '2026-12-14T16:00:00+01:00');
+    assert.equal(await ctx.db.sweepStaleEntries('2026-12-15T00:01:00+01:00'), 1);
+    assert.equal(await statusOf(entry.id), 'INCOMPLETE');
+    assert.equal(await ctx.db.getOpenEntry(ctx.mark.id), null);
+    assert.equal(await ctx.db.sweepStaleEntries('2026-12-15T00:02:00+01:00'), 0);
   });
 
-  it('>14 u open op dezelfde dag → INCOMPLETE; exact 14 u nog niet', () => {
-    const { entry } = ctx.db.clockIn(ctx.mark.id, '2026-12-14T06:00:00+01:00');
-    assert.equal(ctx.db.sweepStaleEntries('2026-12-14T20:00:00+01:00'), 0);
-    assert.equal(statusOf(entry.id), 'OPEN');
-    assert.equal(ctx.db.sweepStaleEntries('2026-12-14T20:01:00+01:00'), 1);
-    assert.equal(statusOf(entry.id), 'INCOMPLETE');
+  it('>14 u open op dezelfde dag → INCOMPLETE; exact 14 u nog niet', async () => {
+    const { entry } = await ctx.db.clockIn(ctx.mark.id, '2026-12-14T06:00:00+01:00');
+    assert.equal(await ctx.db.sweepStaleEntries('2026-12-14T20:00:00+01:00'), 0);
+    assert.equal(await statusOf(entry.id), 'OPEN');
+    assert.equal(await ctx.db.sweepStaleEntries('2026-12-14T20:01:00+01:00'), 1);
+    assert.equal(await statusOf(entry.id), 'INCOMPLETE');
   });
 
-  it('blokkeert nieuw inklokken niet, telt niet mee, en fix rondt correct af', () => {
-    const old = ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00').entry;
+  it('blokkeert nieuw inklokken niet, telt niet mee, en fix rondt correct af', async () => {
+    const old = (await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00')).entry;
 
-    // clockIn veegt zelf, zonder aparte sweep-aanroep
-    const fresh = ctx.db.clockIn(ctx.mark.id, '2026-12-15T08:00:00+01:00');
+    const fresh = await ctx.db.clockIn(ctx.mark.id, '2026-12-15T08:00:00+01:00');
     assert.equal(fresh.alreadyOpen, false);
     assert.notEqual(fresh.entry.id, old.id);
-    assert.equal(statusOf(old.id), 'INCOMPLETE');
-    ctx.db.clockOut(ctx.mark.id, '2026-12-15T17:00:00+01:00');
+    assert.equal(await statusOf(old.id), 'INCOMPLETE');
+    await ctx.db.clockOut(ctx.mark.id, '2026-12-15T17:00:00+01:00');
 
-    const summary = () =>
-      buildWeekSummary(ctx.db.getEntriesForRange(ctx.mark.id, '2026-12-14', '2026-12-20'), 2026, 51, weekOpts);
+    const summary = async () =>
+      buildWeekSummary(await ctx.db.getEntriesForRange(ctx.mark.id, '2026-12-14', '2026-12-20'), 2026, 51, weekOpts);
 
-    let week = summary();
+    let week = await summary();
     assert.equal(week.totalNetMinutes, 480);
     assert.equal(week.workedDays, 1);
     assert.equal(week.incompleteCount, 1);
     assert.equal(week.rows[0].status, 'INCOMPLETE');
     assert.equal(week.rows[0].netMinutes, 0);
-    assert.equal(ctx.db.getIncompleteEntries(ctx.mark.id).length, 1);
+    assert.equal((await ctx.db.getIncompleteEntries(ctx.mark.id)).length, 1);
 
-    const fixed = ctx.db.fixIncompleteEntry(ctx.mark.id, old.id, '16:30');
+    const fixed = await ctx.db.fixIncompleteEntry(ctx.mark.id, old.id, '16:30');
     assert.equal(fixed.status, 'COMPLETED');
     assert.equal(fixed.break_minutes, 60);
     assert.equal(fixed.note, 'Uitkloktijd aangevuld');
     assert.match(fixed.clock_out_at!, /^2026-12-14T16:30.*\+01:00$/);
 
-    week = summary();
+    week = await summary();
     assert.equal(week.totalNetMinutes, 480 + 450);
     assert.equal(week.incompleteCount, 0);
-    assert.equal(ctx.db.getIncompleteEntries(ctx.mark.id).length, 0);
+    assert.equal((await ctx.db.getIncompleteEntries(ctx.mark.id)).length, 0);
   });
 
-  it('fix weigert ongeldige tijd, tijd vóór inklokken en dienst van een collega', () => {
-    const { entry } = ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
-    ctx.db.sweepStaleEntries('2026-12-15T08:00:00+01:00');
-    assert.throws(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '5pm'), /tijdformaat/);
-    assert.throws(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '24:00'), /Ongeldige tijd/);
-    assert.throws(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '07:59'), /na de inkloktijd/);
-    assert.throws(() => ctx.db.fixIncompleteEntry(ctx.andries.id, entry.id, '17:00'), /niet gevonden/);
-    assert.equal(statusOf(entry.id), 'INCOMPLETE');
+  it('fix weigert ongeldige tijd, tijd vóór inklokken en dienst van een collega', async () => {
+    const { entry } = await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
+    await ctx.db.sweepStaleEntries('2026-12-15T08:00:00+01:00');
+    await assert.rejects(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '5pm'), /tijdformaat/);
+    await assert.rejects(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '24:00'), /Ongeldige tijd/);
+    await assert.rejects(() => ctx.db.fixIncompleteEntry(ctx.mark.id, entry.id, '07:59'), /na de inkloktijd/);
+    await assert.rejects(() => ctx.db.fixIncompleteEntry(ctx.andries.id, entry.id, '17:00'), /niet gevonden/);
+    assert.equal(await statusOf(entry.id), 'INCOMPLETE');
   });
 });
 
 // ---------------------------------------------------------------------------
 describe('5. Week- en maandoverzicht', () => {
   let ctx: Ctx;
-  beforeEach(() => (ctx = setup()));
+  beforeEach(async () => {
+    ctx = await setup();
+  });
   afterEach(() => teardown(ctx));
 
   it('lege week: precies 5 EMPTY-regels ma–vr, geen weekend', () => {
     const week = buildWeekSummary([], 2026, 51, weekOpts);
-    assert.deepEqual(week.rows.map((r) => r.dayLabel), ['ma', 'di', 'wo', 'do', 'vr']);
+    assert.deepEqual(
+      week.rows.map((r) => r.dayLabel),
+      ['ma', 'di', 'wo', 'do', 'vr']
+    );
     assert.ok(week.rows.every((r) => r.status === 'EMPTY' && r.netMinutes === 0 && r.entryId === null));
     assert.equal(week.saldoMinutes, -2400);
     assert.equal(week.overtimeMinutes, 0);
   });
 
-  it('niet-gewerkte dag is leeg; gewerkte zaterdag verschijnt extra; overuren kloppen', () => {
-    for (const d of ['14', '15', '17', '18', '19']) addDay(ctx.db, ctx.mark.id, `2026-12-${d}`, '07:00', '18:00');
-    const week = buildWeekSummary(ctx.db.getEntriesForRange(ctx.mark.id, '2026-12-14', '2026-12-20'), 2026, 51, weekOpts);
-    assert.deepEqual(week.rows.map((r) => r.dayLabel), ['ma', 'di', 'wo', 'do', 'vr', 'za']);
+  it('niet-gewerkte dag is leeg; gewerkte zaterdag verschijnt extra; overuren kloppen', async () => {
+    for (const d of ['14', '15', '17', '18', '19']) await addDay(ctx.db, ctx.mark.id, `2026-12-${d}`, '07:00', '18:00');
+    const week = buildWeekSummary(
+      await ctx.db.getEntriesForRange(ctx.mark.id, '2026-12-14', '2026-12-20'),
+      2026,
+      51,
+      weekOpts
+    );
+    assert.deepEqual(
+      week.rows.map((r) => r.dayLabel),
+      ['ma', 'di', 'wo', 'do', 'vr', 'za']
+    );
     assert.equal(week.rows[2].status, 'EMPTY');
     assert.equal(week.totalNetMinutes, 3000);
     assert.equal(week.overtimeMinutes, 600);
     assert.equal(week.saldoMinutes, 600);
   });
 
-  it('maand: werkdagen als lege regels; kalendermaand-uren los van afgesloten ISO-weken', () => {
-    // ISO-week 49: ma 30 nov – zo 6 dec 2026
-    addDay(ctx.db, ctx.mark.id, '2026-11-30', '08:00', '17:00');
-    for (const d of ['01', '02', '03', '04']) addDay(ctx.db, ctx.mark.id, `2026-12-${d}`, '08:00', '17:00');
-    // ISO-week 53 eindigt op 3 jan 2027
-    addDay(ctx.db, ctx.mark.id, '2026-12-28', '08:00', '17:00');
+  it('maand: werkdagen als lege regels; kalendermaand-uren los van afgesloten ISO-weken', async () => {
+    await addDay(ctx.db, ctx.mark.id, '2026-11-30', '08:00', '17:00');
+    for (const d of ['01', '02', '03', '04']) await addDay(ctx.db, ctx.mark.id, `2026-12-${d}`, '08:00', '17:00');
+    await addDay(ctx.db, ctx.mark.id, '2026-12-28', '08:00', '17:00');
 
-    const { reports, monthKey, monthLabel } = scheduling(ctx).scheduler.buildMonthReportData(2026, 12);
+    const { scheduler } = await scheduling(ctx);
+    const { reports, monthKey, monthLabel } = await scheduler.buildMonthReportData(2026, 12);
     const month = reports.find((r) => r.employee.id === ctx.mark.id)!.summary;
 
     assert.equal(monthKey, '2026-12');
@@ -311,10 +332,13 @@ describe('5. Week- en maandoverzicht', () => {
     assert.ok(month.rows.every((r) => r.workDate.startsWith('2026-12')));
 
     assert.equal(month.workedDays, 5);
-    assert.equal(month.totalNetMinutes, 5 * 480, '30 nov telt niet in kalendermaand');
+    assert.equal(month.totalNetMinutes, 5 * 480);
 
-    assert.deepEqual(month.completedWeeks.map((w) => w.weekKey), ['2026-W49', '2026-W50', '2026-W51', '2026-W52']);
-    assert.equal(month.completedWeeks[0].totalNetMinutes, 5 * 480, '30 nov telt wel in week 49');
+    assert.deepEqual(
+      month.completedWeeks.map((w) => w.weekKey),
+      ['2026-W49', '2026-W50', '2026-W51', '2026-W52']
+    );
+    assert.equal(month.completedWeeks[0].totalNetMinutes, 5 * 480);
     assert.equal(month.completedWeeks[0].saldoMinutes, 0);
   });
 
@@ -324,21 +348,21 @@ describe('5. Week- en maandoverzicht', () => {
     assert.ok(!keys(2026, 12).includes('2026-W53'));
   });
 
-  it('tweede dienst open haalt afgeronde ochtenduren niet uit het weektotaal', () => {
-    addDay(ctx.db, ctx.mark.id, '2026-12-14', '08:00', '12:00');
-    ctx.db.clockIn(ctx.mark.id, '2026-12-14T13:00:00+01:00');
-    const week = buildWeekSummary(ctx.db.getEntriesForDate(ctx.mark.id, '2026-12-14'), 2026, 51, weekOpts);
+  it('tweede dienst open haalt afgeronde ochtenduren niet uit het weektotaal', async () => {
+    await addDay(ctx.db, ctx.mark.id, '2026-12-14', '08:00', '12:00');
+    await ctx.db.clockIn(ctx.mark.id, '2026-12-14T13:00:00+01:00');
+    const week = buildWeekSummary(await ctx.db.getEntriesForDate(ctx.mark.id, '2026-12-14'), 2026, 51, weekOpts);
     assert.equal(week.totalNetMinutes, 240);
   });
 
-  it('fixIncompleteEntry weigert een al afgeronde dienst te overschrijven', () => {
-    const done = addDay(ctx.db, ctx.mark.id, '2026-12-14', '08:00', '12:00');
-    assert.throws(() => ctx.db.fixIncompleteEntry(ctx.mark.id, done.id, '23:00'));
+  it('fixIncompleteEntry weigert een al afgeronde dienst te overschrijven', async () => {
+    const done = await addDay(ctx.db, ctx.mark.id, '2026-12-14', '08:00', '12:00');
+    await assert.rejects(() => ctx.db.fixIncompleteEntry(ctx.mark.id, done.id, '23:00'));
   });
 
-  it('clock-out op een dienst van gisteren boekt geen 25 uur', () => {
-    ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
-    const { entry } = ctx.db.clockOut(ctx.mark.id, '2026-12-15T09:00:00+01:00');
+  it('clock-out op een dienst van gisteren boekt geen 25 uur', async () => {
+    await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00');
+    const { entry } = await ctx.db.clockOut(ctx.mark.id, '2026-12-15T09:00:00+01:00');
     assert.equal(entry, null);
   });
 });
@@ -350,8 +374,8 @@ describe('6. Express API: scheiding Mark / Andries', () => {
   let base: string;
 
   before(async () => {
-    ctx = setup();
-    const { push, mailer, scheduler } = scheduling(ctx);
+    ctx = await setup();
+    const { push, mailer, scheduler } = await scheduling(ctx);
     const app = createApp({ config: ctx.config, db: ctx.db, push, mailer, scheduler, adminToken: ctx.adminToken });
     await new Promise<void>((resolve) => {
       server = app.listen(0, '127.0.0.1', () => resolve());
@@ -381,7 +405,7 @@ describe('6. Express API: scheiding Mark / Andries', () => {
     assert.equal(andries.employee.name, 'Andries');
     assert.equal(andries.status, 'NOT_CLOCKED_IN');
     assert.equal(andries.openEntry, null);
-    assert.equal(ctx.db.getEntriesForRange(ctx.andries.id, '2000-01-01', '2999-12-31').length, 0);
+    assert.equal((await ctx.db.getEntriesForRange(ctx.andries.id, '2000-01-01', '2999-12-31')).length, 0);
     assert.equal((await post(`/api/u/${ctx.andries.token}/clock-out`)).status, 400);
     assert.equal((await state(ctx.mark.token)).status, 'CLOCKED_IN');
 
@@ -391,7 +415,7 @@ describe('6. Express API: scheiding Mark / Andries', () => {
 
   it('onvolledige dienst: collega kan hem niet fixen, eigenaar wel', async () => {
     const yesterday = nowInTz(TZ).minus({ days: 1 }).set({ hour: 8, minute: 0, second: 0 }).toISO()!;
-    const { entry } = ctx.db.clockIn(ctx.andries.id, yesterday);
+    const { entry } = await ctx.db.clockIn(ctx.andries.id, yesterday);
     assert.equal((await state(ctx.andries.token)).incompleteEntries.length, 1);
     assert.equal((await state(ctx.mark.token)).incompleteEntries.length, 0);
 
@@ -424,7 +448,7 @@ describe('6. Express API: scheiding Mark / Andries', () => {
     assert.ok(cmd.includes('\r\n'));
   });
 
-  it('onbekend token en fout admintoken → 404; geen lek van data', async () => {
+  it('onbekend token, fout admintoken en ongeldige maand → 404/400', async () => {
     for (const url of [
       '/u/onbekend',
       '/u/onbekend/manifest.webmanifest',
@@ -436,31 +460,41 @@ describe('6. Express API: scheiding Mark / Andries', () => {
       assert.equal((await fetch(base + url)).status, 404, url);
     }
     assert.equal((await post('/api/u/onbekend/clock-in')).status, 404);
+    assert.equal((await fetch(`${base}/api/admin/${ctx.adminToken}/report/month/2026-13.pdf`)).status, 400);
   });
 
-  it('admin: overzicht toont beide medewerkers, maand-PDF is een PDF', async () => {
+  it('admin: overzicht toont beide medewerkers, maand-PDF is een PDF, cron tick werkt', async () => {
     const overview: any = await (await fetch(`${base}/api/admin/${ctx.adminToken}/overview`)).json();
-    assert.deepEqual(overview.employees.map((e: any) => e.name), ['Mark', 'Andries']);
+    assert.deepEqual(
+      overview.employees.map((e: any) => e.name),
+      ['Mark', 'Andries']
+    );
     assert.equal(overview.settings.autoEmailEnabled, false);
 
     const pdf = await fetch(`${base}/api/admin/${ctx.adminToken}/report/month/2026-12.pdf`);
     assert.equal(pdf.status, 200);
     assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
+
+    const tick = await fetch(`${base}/api/cron/tick`);
+    assert.equal(tick.status, 200);
+    assert.equal((await tick.json() as any).ok, true);
   });
 });
 
 // ---------------------------------------------------------------------------
 describe('7. Scheduler: herinneringen en maandrapport', () => {
   let ctx: Ctx;
-  beforeEach(() => (ctx = setup()));
+  beforeEach(async () => {
+    ctx = await setup();
+  });
   afterEach(() => teardown(ctx));
 
   const monday = '2026-12-14';
   const at = (time: string, date = monday) => `${date}T${time}:00+01:00`;
 
   it('08:05: alleen niet-ingeklokte medewerker krijgt melding, maximaal 1×', async () => {
-    const { scheduler, push } = scheduling(ctx);
-    ctx.db.clockIn(ctx.mark.id, at('07:55'));
+    const { scheduler, push } = await scheduling(ctx);
+    await ctx.db.clockIn(ctx.mark.id, at('07:55'));
 
     assert.equal((await scheduler.tick(at('08:04'))).remindersSent, 0);
     assert.equal((await scheduler.tick(at('08:05'))).remindersSent, 1);
@@ -468,18 +502,18 @@ describe('7. Scheduler: herinneringen en maandrapport', () => {
     assert.equal((await scheduler.tick(at('09:00'))).remindersSent, 0);
 
     assert.deepEqual(push.calls, [{ userId: ctx.andries.id, url: `/u/${ctx.andries.token}` }]);
-    assert.equal(ctx.db.hasNotificationSent(ctx.mark.id, monday, 'CLOCK_IN'), false);
+    assert.equal(await ctx.db.hasNotificationSent(ctx.mark.id, monday, 'CLOCK_IN'), false);
   });
 
   it('dedup overleeft een herstart; volgende werkdag weer een melding', async () => {
-    await scheduling(ctx).scheduler.tick(at('08:05'));
-    const second = scheduling(ctx);
+    await (await scheduling(ctx)).scheduler.tick(at('08:05'));
+    const second = await scheduling(ctx);
     assert.equal((await second.scheduler.tick(at('08:10'))).remindersSent, 0);
     assert.equal((await second.scheduler.tick(at('08:05', '2026-12-15'))).remindersSent, 2);
   });
 
   it('niet in het weekend en niet na 11:00', async () => {
-    const { scheduler, push } = scheduling(ctx);
+    const { scheduler, push } = await scheduling(ctx);
     await scheduler.tick(at('08:05', '2026-12-19'));
     await scheduler.tick(at('08:05', '2026-12-20'));
     await scheduler.tick(at('11:01'));
@@ -487,7 +521,7 @@ describe('7. Scheduler: herinneringen en maandrapport', () => {
   });
 
   it('mislukte push wordt niet als verzonden gelogd en later opnieuw geprobeerd', async () => {
-    const { scheduler, push } = scheduling(ctx);
+    const { scheduler, push } = await scheduling(ctx);
     push.result = { sent: 0, failed: 1 };
     assert.equal((await scheduler.tick(at('08:05'))).remindersSent, 0);
     push.result = { sent: 1, failed: 0 };
@@ -495,17 +529,17 @@ describe('7. Scheduler: herinneringen en maandrapport', () => {
   });
 
   it('maandrapport 2× aanroepen → exact 1× verstuurd', async () => {
-    const { scheduler, mailer } = scheduling(ctx);
+    const { scheduler, mailer } = await scheduling(ctx);
     assert.equal(await scheduler.sendMonthReport(2026, 12), true);
     assert.equal(await scheduler.sendMonthReport(2026, 12), false);
     assert.equal(mailer.calls.length, 1);
     assert.equal(mailer.calls[0].attachmentFilename, 'wiscomex-uren-2026-12.pdf');
-    assert.equal(ctx.db.getReportRun('MONTH', '2026-12')?.attempts, 1);
+    assert.equal((await ctx.db.getReportRun('MONTH', '2026-12'))?.attempts, 1);
   });
 
   it('automatisch: pas op 1 januari vanaf 07:00, daarna nooit dubbel', async () => {
-    ctx.db.setSetting('auto_email_enabled', 'true');
-    const { scheduler, mailer } = scheduling(ctx);
+    await ctx.db.setSetting('auto_email_enabled', 'true');
+    const { scheduler, mailer } = await scheduling(ctx);
     assert.equal((await scheduler.tick(at('06:59', '2027-01-01'))).reportsSent, 0);
     assert.equal((await scheduler.tick(at('07:00', '2027-01-01'))).reportsSent, 1);
     assert.equal((await scheduler.tick(at('07:01', '2027-01-01'))).reportsSent, 0);
@@ -514,25 +548,27 @@ describe('7. Scheduler: herinneringen en maandrapport', () => {
   });
 
   it('kill-switch uit → geen automatische mail', async () => {
-    const { scheduler, mailer } = scheduling(ctx);
+    const { scheduler, mailer } = await scheduling(ctx);
     await scheduler.tick(at('08:00', '2027-01-01'));
     assert.equal(mailer.calls.length, 0);
   });
 
   it('mislukte verzending: maximaal 3 pogingen', async () => {
-    ctx.db.setSetting('auto_email_enabled', 'true');
-    const { scheduler, mailer } = scheduling(ctx);
+    await ctx.db.setSetting('auto_email_enabled', 'true');
+    const { scheduler, mailer } = await scheduling(ctx);
     mailer.fail = true;
     for (const m of ['00', '01', '02', '03', '04']) await scheduler.tick(at(`07:${m}`, '2027-01-01'));
     assert.equal(mailer.calls.length, 3);
-    const run = ctx.db.getReportRun('MONTH', '2026-12')!;
+    const run = (await ctx.db.getReportRun('MONTH', '2026-12'))!;
     assert.equal(run.status, 'FAILED');
     assert.equal(run.attempts, 3);
     assert.equal(run.last_error, 'SMTP down');
   });
 
   it('echte MailerService zonder SMTP: exact één tekstbestand en PDF in de outbox', async () => {
-    const scheduler = new SchedulerService(ctx.db, ctx.config, new FakePush(ctx.db, ctx.config), new MailerService(ctx.config));
+    const push = new FakePush(ctx.db, ctx.config);
+    await push.init();
+    const scheduler = new SchedulerService(ctx.db, ctx.config, push, new MailerService(ctx.config));
     await scheduler.sendMonthReport(2026, 12);
     await scheduler.sendMonthReport(2026, 12);
     const files = fs.readdirSync(ctx.config.outboxDir).sort();
@@ -541,14 +577,14 @@ describe('7. Scheduler: herinneringen en maandrapport', () => {
   });
 
   it('overlappende maandrapport-aanroepen versturen niet dubbel', async () => {
-    const { scheduler, mailer } = scheduling(ctx);
+    const { scheduler, mailer } = await scheduling(ctx);
     mailer.delayMs = 50;
     await Promise.all([scheduler.sendMonthReport(2026, 12), scheduler.sendMonthReport(2026, 12)]);
     assert.equal(mailer.calls.length, 1);
   });
 
   it('overlappende ticks pushen niet dubbel', async () => {
-    const { scheduler, push } = scheduling(ctx);
+    const { scheduler, push } = await scheduling(ctx);
     push.delayMs = 50;
     await Promise.all([scheduler.tick(at('08:05')), scheduler.tick(at('08:05'))]);
     assert.equal(push.calls.length, 2);

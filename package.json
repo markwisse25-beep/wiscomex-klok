@@ -15,6 +15,7 @@
     "dry-run-pdf": "tsx src/scripts/dry-run-pdf.ts"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "express": "^5.1.0",
     "luxon": "^3.6.1",
     "nodemailer": "^7.0.3",

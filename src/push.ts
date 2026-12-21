@@ -21,26 +21,31 @@ export function isValidPushEndpoint(rawEndpoint: string): boolean {
 }
 
 export class PushService {
-  public readonly publicKey: string;
-  private readonly privateKey: string;
+  public publicKey = '';
+  private privateKey = '';
   private readonly db: KlokDb;
+  private readonly config: AppConfig;
 
   constructor(db: KlokDb, config: AppConfig) {
     this.db = db;
-    let pub = config.vapidPublicKey || db.getSetting('vapid_public_key') || '';
-    let priv = config.vapidPrivateKey || db.getSetting('vapid_private_key') || '';
+    this.config = config;
+  }
+
+  public async init(): Promise<void> {
+    let pub = this.config.vapidPublicKey || (await this.db.getSetting('vapid_public_key')) || '';
+    let priv = this.config.vapidPrivateKey || (await this.db.getSetting('vapid_private_key')) || '';
 
     if (!pub || !priv) {
       const generated = webpush.generateVAPIDKeys();
       pub = generated.publicKey;
       priv = generated.privateKey;
-      db.setSetting('vapid_public_key', pub);
-      db.setSetting('vapid_private_key', priv);
+      await this.db.setSetting('vapid_public_key', pub);
+      await this.db.setSetting('vapid_private_key', priv);
     }
 
     this.publicKey = pub;
     this.privateKey = priv;
-    webpush.setVapidDetails(config.vapidSubject, this.publicKey, this.privateKey);
+    webpush.setVapidDetails(this.config.vapidSubject, this.publicKey, this.privateKey);
   }
 
   public async sendToEmployee(
@@ -48,7 +53,7 @@ export class PushService {
     payload: { title: string; body: string; url: string },
     options: { ttlSeconds?: number } = {}
   ): Promise<{ sent: number; failed: number }> {
-    const subs = this.db.listPushSubscriptions(userId);
+    const subs = await this.db.listPushSubscriptions(userId);
     let sent = 0;
     let failed = 0;
 
@@ -67,7 +72,7 @@ export class PushService {
     ttlSeconds?: number
   ): Promise<boolean> {
     if (!isValidPushEndpoint(sub.endpoint)) {
-      this.db.deletePushSubscription(sub.endpoint);
+      await this.db.deletePushSubscription(sub.endpoint);
       return false;
     }
     try {
@@ -83,7 +88,7 @@ export class PushService {
     } catch (err: unknown) {
       const statusCode = (err as { statusCode?: number })?.statusCode;
       if (statusCode === 404 || statusCode === 410) {
-        this.db.deletePushSubscription(sub.endpoint);
+        await this.db.deletePushSubscription(sub.endpoint);
       }
       return false;
     }

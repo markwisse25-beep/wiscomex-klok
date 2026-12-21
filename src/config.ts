@@ -31,8 +31,11 @@ export interface AppConfig {
   publicBaseUrl: string;
   timezone: string;
   dbPath: string;
+  tursoUrl: string;
+  tursoAuthToken: string;
   outboxDir: string;
   adminToken: string;
+  cronSecret: string;
   seedEmployees: Array<{ name: string; email: string }>;
   autoEmailEnabled: boolean;
   weeklyEmailEnabled: boolean;
@@ -76,15 +79,22 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const dbPath = path.resolve(process.cwd(), overrides.dbPath ?? process.env.DB_PATH ?? './data/wiscomex-klok.db');
   const outboxDir = path.resolve(path.dirname(dbPath), 'outbox');
   const port = overrides.port ?? Number(process.env.PORT ?? '3080');
-  const baseUrl = (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? `http://localhost:${port}`).replace(/\/+$/, '');
+  const renderExternalUrl = (process.env.RENDER_EXTERNAL_URL ?? '').trim();
+  const baseUrl = (
+    overrides.publicBaseUrl ??
+    (process.env.PUBLIC_BASE_URL || renderExternalUrl || `http://localhost:${port}`)
+  ).replace(/\/+$/, '');
 
   return {
     port,
     publicBaseUrl: baseUrl,
     timezone: overrides.timezone ?? process.env.TIMEZONE ?? 'Europe/Amsterdam',
     dbPath,
+    tursoUrl: overrides.tursoUrl ?? (process.env.TURSO_DATABASE_URL ?? '').trim(),
+    tursoAuthToken: overrides.tursoAuthToken ?? (process.env.TURSO_AUTH_TOKEN ?? '').trim(),
     outboxDir: overrides.outboxDir ?? outboxDir,
     adminToken: overrides.adminToken ?? process.env.ADMIN_TOKEN ?? '',
+    cronSecret: overrides.cronSecret ?? (process.env.CRON_SECRET ?? '').trim(),
     seedEmployees: overrides.seedEmployees ?? parseSeedEmployees(process.env.SEED_EMPLOYEES),
     autoEmailEnabled: overrides.autoEmailEnabled ?? parseBool(process.env.AUTO_EMAIL_ENABLED, false),
     weeklyEmailEnabled: overrides.weeklyEmailEnabled ?? parseBool(process.env.WEEKLY_EMAIL_ENABLED, false),

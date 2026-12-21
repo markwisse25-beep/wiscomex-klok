@@ -5,17 +5,28 @@ import { PushService } from './push.js';
 import { SchedulerService } from './scheduler.js';
 import { createApp } from './server.js';
 
-const config = loadConfig();
-const db = new KlokDb(config.dbPath, config.timezone);
-const { adminToken } = db.initDefaults(config);
-const push = new PushService(db, config);
-const mailer = new MailerService(config);
-const scheduler = new SchedulerService(db, config, push, mailer);
-const app = createApp({ config, db, push, mailer, scheduler, adminToken });
+async function main(): Promise<void> {
+  const config = loadConfig();
+  const db = new KlokDb(
+    { dbPath: config.dbPath, tursoUrl: config.tursoUrl, tursoAuthToken: config.tursoAuthToken },
+    config.timezone
+  );
+  const { adminToken } = await db.initDefaults(config);
+  const push = new PushService(db, config);
+  await push.init();
+  const mailer = new MailerService(config);
+  const scheduler = new SchedulerService(db, config, push, mailer);
+  const app = createApp({ config, db, push, mailer, scheduler, adminToken });
 
-scheduler.start();
+  scheduler.start();
 
-app.listen(config.port, '0.0.0.0', () => {
-  console.log(`Wiscomex Klok draait op ${config.publicBaseUrl} (poort ${config.port})`);
-  console.log('Gebruik "npm run print-links" om de beheer- en medewerkerslinks te tonen.');
+  app.listen(config.port, '0.0.0.0', () => {
+    console.log(`Wiscomex Klok draait op ${config.publicBaseUrl} (poort ${config.port})`);
+    console.log('Gebruik "npm run print-links" om de beheer- en medewerkerslinks te tonen.');
+  });
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
 });

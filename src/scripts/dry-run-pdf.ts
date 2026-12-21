@@ -12,6 +12,8 @@ async function main(): Promise<void> {
   const outboxDir = path.resolve(process.cwd(), 'data', 'outbox');
   const config = loadConfig({
     dbPath: path.join(tmpDir, 'dryrun.db'),
+    tursoUrl: '',
+    tursoAuthToken: '',
     outboxDir,
     autoEmailEnabled: false,
     dryRunRecipient: '',
@@ -19,37 +21,35 @@ async function main(): Promise<void> {
   });
 
   const db = new KlokDb(config.dbPath, config.timezone);
-  db.initDefaults(config);
-  const [mark, andries] = db.listEmployees(true);
+  await db.initDefaults(config);
+  const [mark, andries] = await db.listEmployees(true);
 
-  // Sample December 2026 days for Mark & Andries (including an empty workday and a short day)
-  db.insertCompletedEntryForTest({
+  await db.insertCompletedEntryForTest({
     userId: mark.id,
     workDate: '2026-12-14',
     clockInIso: '2026-12-14T08:00:00+01:00',
     clockOutIso: '2026-12-14T17:00:00+01:00',
   });
-  db.insertCompletedEntryForTest({
+  await db.insertCompletedEntryForTest({
     userId: mark.id,
     workDate: '2026-12-15',
     clockInIso: '2026-12-15T07:55:00+01:00',
     clockOutIso: '2026-12-15T17:30:00+01:00',
   });
-  // 16 dec intentionally unworked -> empty row!
-  db.insertCompletedEntryForTest({
+  await db.insertCompletedEntryForTest({
     userId: mark.id,
     workDate: '2026-12-17',
     clockInIso: '2026-12-17T08:00:00+01:00',
-    clockOutIso: '2026-12-17T12:00:00+01:00', // 4h short day -> 0 min break
+    clockOutIso: '2026-12-17T12:00:00+01:00',
   });
 
-  db.insertCompletedEntryForTest({
+  await db.insertCompletedEntryForTest({
     userId: andries.id,
     workDate: '2026-12-14',
     clockInIso: '2026-12-14T08:00:00+01:00',
     clockOutIso: '2026-12-14T17:00:00+01:00',
   });
-  db.insertCompletedEntryForTest({
+  await db.insertCompletedEntryForTest({
     userId: andries.id,
     workDate: '2026-12-15',
     clockInIso: '2026-12-15T08:00:00+01:00',
@@ -57,6 +57,7 @@ async function main(): Promise<void> {
   });
 
   const push = new PushService(db, config);
+  await push.init();
   const mailer = new MailerService(config);
   const scheduler = new SchedulerService(db, config, push, mailer);
 

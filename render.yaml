@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: wiscomex-klok
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TIMEZONE
+        value: Europe/Amsterdam
+      - key: SEED_EMPLOYEES
+        value: "Mark:,Andries:"
+      - key: AUTO_EMAIL_ENABLED
+        value: "false"
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false

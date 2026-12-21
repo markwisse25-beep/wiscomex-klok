@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { createClient, type Client, type InValue, type ResultSet } from '@libsql/client';
 import {
   DEFAULT_BREAK_DURATION_MIN,
   DEFAULT_BREAK_THRESHOLD_MIN,
@@ -63,21 +63,47 @@ export function generateEmployeeToken(name: string): string {
   return `${slugifyName(name)}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
-export class KlokDb {
-  public readonly db: DatabaseSync;
-  public readonly timezone: string;
+function toPlainRows<T>(res: ResultSet): T[] {
+  return res.rows.map((row) => {
+    const obj: Record<string, unknown> = {};
+    for (const col of res.columns) {
+      obj[col] = row[col];
+    }
+    return obj as T;
+  });
+}
 
-  constructor(dbPath: string, timezone = 'Europe/Amsterdam') {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
+export class KlokDb {
+  public readonly client: Client;
+  public readonly timezone: string;
+  private readonly isLocalFile: boolean;
+
+  constructor(
+    dbPathOrOpts: string | { dbPath: string; tursoUrl?: string; tursoAuthToken?: string },
+    timezone = 'Europe/Amsterdam'
+  ) {
     this.timezone = timezone;
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.migrate();
+    const opts = typeof dbPathOrOpts === 'string' ? { dbPath: dbPathOrOpts } : dbPathOrOpts;
+
+    if (opts.tursoUrl) {
+      this.isLocalFile = false;
+      this.client = createClient({
+        url: opts.tursoUrl,
+        authToken: opts.tursoAuthToken || undefined,
+      });
+    } else {
+      this.isLocalFile = true;
+      fs.mkdirSync(path.dirname(opts.dbPath), { recursive: true });
+      this.client = createClient({ url: `file:${opts.dbPath}` });
+    }
   }
 
-  private migrate(): void {
-    this.db.exec(`
+  public async init(): Promise<void> {
+    if (this.isLocalFile) {
+      await this.client.execute('PRAGMA journal_mode = WAL');
+    }
+    await this.client.execute('PRAGMA foreign_keys = ON');
+    await this.client.executeMultiple(`
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -149,51 +175,59 @@ export class KlokDb {
     `);
   }
 
-  public initDefaults(config: AppConfig): { adminToken: string; seededEmployees: EmployeeRecord[] } {
-    let adminToken = config.adminToken || this.getSetting('admin_token') || '';
+  private async queryAll<T>(sql: string, args: InValue[] = []): Promise<T[]> {
+    const res = await this.client.execute({ sql, args });
+    return toPlainRows<T>(res);
+  }
+
+  private async queryOne<T>(sql: string, args: InValue[] = []): Promise<T | null> {
+    const rows = await this.queryAll<T>(sql, args);
+    return rows[0] ?? null;
+  }
+
+  public async initDefaults(config: AppConfig): Promise<{ adminToken: string; seededEmployees: EmployeeRecord[] }> {
+    await this.init();
+
+    let adminToken = config.adminToken || (await this.getSetting('admin_token')) || '';
     if (!adminToken) {
       adminToken = `admin-${crypto.randomBytes(10).toString('hex')}`;
-      this.setSetting('admin_token', adminToken);
+      await this.setSetting('admin_token', adminToken);
     } else if (config.adminToken) {
-      this.setSetting('admin_token', config.adminToken);
+      await this.setSetting('admin_token', config.adminToken);
     }
 
-    if (this.getSetting('auto_email_enabled') === null) {
-      this.setSetting('auto_email_enabled', config.autoEmailEnabled ? 'true' : 'false');
+    if ((await this.getSetting('auto_email_enabled')) === null) {
+      await this.setSetting('auto_email_enabled', config.autoEmailEnabled ? 'true' : 'false');
     }
-    if (this.getSetting('rinus_email') === null && config.rinusEmail) {
-      this.setSetting('rinus_email', config.rinusEmail);
+    if ((await this.getSetting('rinus_email')) === null && config.rinusEmail) {
+      await this.setSetting('rinus_email', config.rinusEmail);
     }
 
-    const existingCount = (
-      this.db.prepare('SELECT COUNT(*) as c FROM employees').get() as { c: number }
-    ).c;
+    const countRow = await this.queryOne<{ c: number }>('SELECT COUNT(*) as c FROM employees');
+    const existingCount = Number(countRow?.c ?? 0);
 
     const seededEmployees: EmployeeRecord[] = [];
     if (existingCount === 0) {
       for (const emp of config.seedEmployees) {
-        seededEmployees.push(this.createEmployee({ name: emp.name, email: emp.email }));
+        seededEmployees.push(await this.createEmployee({ name: emp.name, email: emp.email }));
       }
     }
     return { adminToken, seededEmployees };
   }
 
-  public getSetting(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-      | { value: string }
-      | undefined;
+  public async getSetting(key: string): Promise<string | null> {
+    const row = await this.queryOne<{ value: string }>('SELECT value FROM settings WHERE key = ?', [key]);
     return row ? row.value : null;
   }
 
-  public setSetting(key: string, value: string): void {
-    this.db
-      .prepare(
-        'INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-      )
-      .run(key, value);
+  public async setSetting(key: string, value: string): Promise<void> {
+    await this.client.execute({
+      sql: 'INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+      args: [key, value],
+    });
   }
 
-  public createEmployee(input: {
+  public async createEmployee(input: {
     name: string;
     email?: string;
     token?: string;
@@ -201,15 +235,13 @@ export class KlokDb {
     breakThresholdMin?: number;
     breakDurationMin?: number;
     reminderTime?: string;
-  }): EmployeeRecord {
+  }): Promise<EmployeeRecord> {
     const token = input.token || generateEmployeeToken(input.name);
     const createdAt = nowInTz(this.timezone).toISO()!;
-    const res = this.db
-      .prepare(
-        `INSERT INTO employees(name, email, token, weekly_hours, break_threshold_min, break_duration_min, reminder_time, active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
-      )
-      .run(
+    const res = await this.client.execute({
+      sql: `INSERT INTO employees(name, email, token, weekly_hours, break_threshold_min, break_duration_min, reminder_time, active, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      args: [
         input.name.trim(),
         (input.email ?? '').trim(),
         token,
@@ -217,105 +249,104 @@ export class KlokDb {
         input.breakThresholdMin ?? DEFAULT_BREAK_THRESHOLD_MIN,
         input.breakDurationMin ?? DEFAULT_BREAK_DURATION_MIN,
         input.reminderTime ?? '08:05',
-        createdAt
-      );
-    return this.getEmployeeById(Number(res.lastInsertRowid))!;
+        createdAt,
+      ],
+    });
+    return (await this.getEmployeeById(Number(res.lastInsertRowid)))!;
   }
 
-  public listEmployees(onlyActive = true): EmployeeRecord[] {
+  public async listEmployees(onlyActive = true): Promise<EmployeeRecord[]> {
     const sql = onlyActive
       ? 'SELECT * FROM employees WHERE active = 1 ORDER BY id ASC'
       : 'SELECT * FROM employees ORDER BY id ASC';
-    return this.db.prepare(sql).all() as unknown as EmployeeRecord[];
+    return this.queryAll<EmployeeRecord>(sql);
   }
 
-  public getEmployeeById(id: number): EmployeeRecord | null {
-    return (
-      (this.db.prepare('SELECT * FROM employees WHERE id = ?').get(id) as unknown as EmployeeRecord | undefined) ??
-      null
-    );
+  public async getEmployeeById(id: number): Promise<EmployeeRecord | null> {
+    return this.queryOne<EmployeeRecord>('SELECT * FROM employees WHERE id = ?', [id]);
   }
 
-  public getEmployeeByToken(token: string): EmployeeRecord | null {
-    return (
-      (this.db
-        .prepare('SELECT * FROM employees WHERE token = ? AND active = 1')
-        .get(token) as unknown as EmployeeRecord | undefined) ?? null
-    );
+  public async getEmployeeByToken(token: string): Promise<EmployeeRecord | null> {
+    return this.queryOne<EmployeeRecord>('SELECT * FROM employees WHERE token = ? AND active = 1', [token]);
   }
 
-  public updateEmployee(
+  public async updateEmployee(
     id: number,
-    patch: Partial<{ name: string; email: string; weekly_hours: number; break_duration_min: number; reminder_time: string; active: number }>
-  ): EmployeeRecord | null {
-    const current = this.getEmployeeById(id);
+    patch: Partial<{
+      name: string;
+      email: string;
+      weekly_hours: number;
+      break_duration_min: number;
+      reminder_time: string;
+      active: number;
+    }>
+  ): Promise<EmployeeRecord | null> {
+    const current = await this.getEmployeeById(id);
     if (!current) return null;
-    this.db
-      .prepare(
-        `UPDATE employees
-         SET name = ?, email = ?, weekly_hours = ?, break_duration_min = ?, reminder_time = ?, active = ?
-         WHERE id = ?`
-      )
-      .run(
+    await this.client.execute({
+      sql: `UPDATE employees
+            SET name = ?, email = ?, weekly_hours = ?, break_duration_min = ?, reminder_time = ?, active = ?
+            WHERE id = ?`,
+      args: [
         patch.name ?? current.name,
         patch.email ?? current.email,
         patch.weekly_hours ?? current.weekly_hours,
         patch.break_duration_min ?? current.break_duration_min,
         patch.reminder_time ?? current.reminder_time,
         patch.active ?? current.active,
-        id
-      );
+        id,
+      ],
+    });
     return this.getEmployeeById(id);
   }
 
-  public sweepStaleEntries(nowIso?: string): number {
+  public async sweepStaleEntries(nowIso?: string): Promise<number> {
     const now = nowInTz(this.timezone, nowIso);
-    const openEntries = this.db
-      .prepare("SELECT * FROM time_entries WHERE status = 'OPEN'")
-      .all() as unknown as TimeEntryRecord[];
+    const openEntries = await this.queryAll<TimeEntryRecord>("SELECT * FROM time_entries WHERE status = 'OPEN'");
     let count = 0;
     for (const entry of openEntries) {
       if (isEntryStale(entry, now)) {
-        this.db
-          .prepare("UPDATE time_entries SET status = 'INCOMPLETE' WHERE id = ? AND status = 'OPEN'")
-          .run(entry.id);
+        await this.client.execute({
+          sql: "UPDATE time_entries SET status = 'INCOMPLETE' WHERE id = ? AND status = 'OPEN'",
+          args: [entry.id],
+        });
         count += 1;
       }
     }
     return count;
   }
 
-  public getOpenEntry(userId: number): TimeEntryRecord | null {
-    return (
-      (this.db
-        .prepare("SELECT * FROM time_entries WHERE user_id = ? AND status = 'OPEN' LIMIT 1")
-        .get(userId) as unknown as TimeEntryRecord | undefined) ?? null
+  public async getOpenEntry(userId: number): Promise<TimeEntryRecord | null> {
+    return this.queryOne<TimeEntryRecord>(
+      "SELECT * FROM time_entries WHERE user_id = ? AND status = 'OPEN' LIMIT 1",
+      [userId]
     );
   }
 
-  public getEntriesForRange(userId: number, startDate: string, endDate: string): TimeEntryRecord[] {
-    return this.db
-      .prepare(
-        'SELECT * FROM time_entries WHERE user_id = ? AND work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC'
-      )
-      .all(userId, startDate, endDate) as unknown as TimeEntryRecord[];
+  public async getEntriesForRange(userId: number, startDate: string, endDate: string): Promise<TimeEntryRecord[]> {
+    return this.queryAll<TimeEntryRecord>(
+      'SELECT * FROM time_entries WHERE user_id = ? AND work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC',
+      [userId, startDate, endDate]
+    );
   }
 
-  public getEntriesForDate(userId: number, workDate: string): TimeEntryRecord[] {
-    return this.db
-      .prepare('SELECT * FROM time_entries WHERE user_id = ? AND work_date = ? ORDER BY clock_in_at ASC')
-      .all(userId, workDate) as unknown as TimeEntryRecord[];
+  public async getEntriesForDate(userId: number, workDate: string): Promise<TimeEntryRecord[]> {
+    return this.queryAll<TimeEntryRecord>(
+      'SELECT * FROM time_entries WHERE user_id = ? AND work_date = ? ORDER BY clock_in_at ASC',
+      [userId, workDate]
+    );
   }
 
-  public getIncompleteEntries(userId: number): TimeEntryRecord[] {
-    return this.db
-      .prepare("SELECT * FROM time_entries WHERE user_id = ? AND status = 'INCOMPLETE' ORDER BY work_date DESC")
-      .all(userId) as unknown as TimeEntryRecord[];
+  public async getIncompleteEntries(userId: number): Promise<TimeEntryRecord[]> {
+    return this.queryAll<TimeEntryRecord>(
+      "SELECT * FROM time_entries WHERE user_id = ? AND status = 'INCOMPLETE' ORDER BY work_date DESC",
+      [userId]
+    );
   }
 
-  public clockIn(userId: number, nowIso?: string): { entry: TimeEntryRecord; alreadyOpen: boolean } {
-    this.sweepStaleEntries(nowIso);
-    const existingOpen = this.getOpenEntry(userId);
+  public async clockIn(userId: number, nowIso?: string): Promise<{ entry: TimeEntryRecord; alreadyOpen: boolean }> {
+    await this.sweepStaleEntries(nowIso);
+    const existingOpen = await this.getOpenEntry(userId);
     if (existingOpen) {
       return { entry: existingOpen, alreadyOpen: true };
     }
@@ -323,26 +354,28 @@ export class KlokDb {
     const now = nowInTz(this.timezone, nowIso);
     const workDate = now.toISODate()!;
     const iso = now.toISO()!;
-    const res = this.db
-      .prepare(
-        `INSERT INTO time_entries(user_id, work_date, clock_in_at, status)
-         VALUES (?, ?, ?, 'OPEN')`
-      )
-      .run(userId, workDate, iso);
+    const res = await this.client.execute({
+      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, status)
+            VALUES (?, ?, ?, 'OPEN')`,
+      args: [userId, workDate, iso],
+    });
 
-    const created = this.db
-      .prepare('SELECT * FROM time_entries WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as unknown as TimeEntryRecord;
+    const created = (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+      Number(res.lastInsertRowid),
+    ]))!;
     return { entry: created, alreadyOpen: false };
   }
 
-  public clockOut(
+  public async clockOut(
     userId: number,
     nowIso?: string
-  ): { entry: TimeEntryRecord | null; calc: { grossMinutes: number; breakMinutes: number; netMinutes: number } | null } {
-    this.sweepStaleEntries(nowIso);
-    const emp = this.getEmployeeById(userId);
-    const open = this.getOpenEntry(userId);
+  ): Promise<{
+    entry: TimeEntryRecord | null;
+    calc: { grossMinutes: number; breakMinutes: number; netMinutes: number } | null;
+  }> {
+    await this.sweepStaleEntries(nowIso);
+    const emp = await this.getEmployeeById(userId);
+    const open = await this.getOpenEntry(userId);
     if (!emp || !open) {
       return { entry: null, calc: null };
     }
@@ -353,31 +386,28 @@ export class KlokDb {
       breakDurationMin: emp.break_duration_min,
     });
 
-    this.db
-      .prepare(
-        `UPDATE time_entries
-         SET clock_out_at = ?, break_minutes = ?, status = 'COMPLETED'
-         WHERE id = ? AND status = 'OPEN'`
-      )
-      .run(clockOutIso, calc.breakMinutes, open.id);
+    await this.client.execute({
+      sql: `UPDATE time_entries
+            SET clock_out_at = ?, break_minutes = ?, status = 'COMPLETED'
+            WHERE id = ? AND status = 'OPEN'`,
+      args: [clockOutIso, calc.breakMinutes, open.id],
+    });
 
-    const updated = this.db
-      .prepare('SELECT * FROM time_entries WHERE id = ?')
-      .get(open.id) as unknown as TimeEntryRecord;
-
+    const updated = await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [open.id]);
     return { entry: updated, calc };
   }
 
-  public fixIncompleteEntry(
+  public async fixIncompleteEntry(
     userId: number,
     entryId: number,
     clockOutHHMM: string,
     note?: string
-  ): TimeEntryRecord {
-    const emp = this.getEmployeeById(userId);
-    const entry = this.db
-      .prepare('SELECT * FROM time_entries WHERE id = ? AND user_id = ?')
-      .get(entryId, userId) as unknown as TimeEntryRecord | undefined;
+  ): Promise<TimeEntryRecord> {
+    const emp = await this.getEmployeeById(userId);
+    const entry = await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ? AND user_id = ?', [
+      entryId,
+      userId,
+    ]);
 
     if (!emp || !entry) {
       throw new Error('Dienst niet gevonden');
@@ -409,20 +439,17 @@ export class KlokDb {
     });
 
     const cleanNote = (note ?? 'Uitkloktijd aangevuld').trim();
-    this.db
-      .prepare(
-        `UPDATE time_entries
-         SET clock_out_at = ?, break_minutes = ?, status = 'COMPLETED', note = ?
-         WHERE id = ?`
-      )
-      .run(clockOutIso, calc.breakMinutes, cleanNote, entry.id);
+    await this.client.execute({
+      sql: `UPDATE time_entries
+            SET clock_out_at = ?, break_minutes = ?, status = 'COMPLETED', note = ?
+            WHERE id = ?`,
+      args: [clockOutIso, calc.breakMinutes, cleanNote, entry.id],
+    });
 
-    return this.db
-      .prepare('SELECT * FROM time_entries WHERE id = ?')
-      .get(entry.id) as unknown as TimeEntryRecord;
+    return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [entry.id]))!;
   }
 
-  public insertCompletedEntryForTest(input: {
+  public async insertCompletedEntryForTest(input: {
     userId: number;
     workDate: string;
     clockInIso: string;
@@ -430,70 +457,77 @@ export class KlokDb {
     breakMinutes?: number | null;
     status?: EntryStatus;
     note?: string | null;
-  }): TimeEntryRecord {
-    const emp = this.getEmployeeById(input.userId)!;
+  }): Promise<TimeEntryRecord> {
+    const emp = (await this.getEmployeeById(input.userId))!;
     const calc = calcShiftMinutes(input.clockInIso, input.clockOutIso, {
       breakThresholdMin: emp.break_threshold_min,
       breakDurationMin: emp.break_duration_min,
       breakOverrideMin: input.breakMinutes,
     });
-    const res = this.db
-      .prepare(
-        `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
+    const res = await this.client.execute({
+      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      args: [
         input.userId,
         input.workDate,
         input.clockInIso,
         input.clockOutIso,
         calc.breakMinutes,
         input.status ?? 'COMPLETED',
-        input.note ?? null
-      );
-    return this.db
-      .prepare('SELECT * FROM time_entries WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as unknown as TimeEntryRecord;
+        input.note ?? null,
+      ],
+    });
+    return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+      Number(res.lastInsertRowid),
+    ]))!;
   }
 
   // Push subscriptions
-  public savePushSubscription(userId: number, sub: { endpoint: string; p256dh: string; auth: string }): void {
+  public async savePushSubscription(
+    userId: number,
+    sub: { endpoint: string; p256dh: string; auth: string }
+  ): Promise<void> {
     const now = nowInTz(this.timezone).toISO()!;
-    this.db
-      .prepare(
-        `INSERT INTO push_subscriptions(user_id, endpoint, p256dh, auth, created_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`
-      )
-      .run(userId, sub.endpoint, sub.p256dh, sub.auth, now);
+    await this.client.execute({
+      sql: `INSERT INTO push_subscriptions(user_id, endpoint, p256dh, auth, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth`,
+      args: [userId, sub.endpoint, sub.p256dh, sub.auth, now],
+    });
   }
 
-  public listPushSubscriptions(userId: number): PushSubRecord[] {
-    return this.db
-      .prepare('SELECT * FROM push_subscriptions WHERE user_id = ?')
-      .all(userId) as unknown as PushSubRecord[];
+  public async listPushSubscriptions(userId: number): Promise<PushSubRecord[]> {
+    return this.queryAll<PushSubRecord>('SELECT * FROM push_subscriptions WHERE user_id = ?', [userId]);
   }
 
-  public deletePushSubscription(endpoint: string): void {
-    this.db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(endpoint);
+  public async deletePushSubscription(endpoint: string): Promise<void> {
+    await this.client.execute({
+      sql: 'DELETE FROM push_subscriptions WHERE endpoint = ?',
+      args: [endpoint],
+    });
   }
 
   // Notification deduplication
-  public hasNotificationSent(userId: number, workDate: string, kind: string): boolean {
-    const row = this.db
-      .prepare('SELECT 1 FROM notification_log WHERE user_id = ? AND work_date = ? AND kind = ?')
-      .get(userId, workDate, kind);
+  public async hasNotificationSent(userId: number, workDate: string, kind: string): Promise<boolean> {
+    const row = await this.queryOne<{ x: number }>(
+      'SELECT 1 as x FROM notification_log WHERE user_id = ? AND work_date = ? AND kind = ?',
+      [userId, workDate, kind]
+    );
     return Boolean(row);
   }
 
-  public logNotificationSent(userId: number, workDate: string, kind: string, channel: string): boolean {
+  public async logNotificationSent(
+    userId: number,
+    workDate: string,
+    kind: string,
+    channel: string
+  ): Promise<boolean> {
     try {
       const now = nowInTz(this.timezone).toISO()!;
-      this.db
-        .prepare(
-          'INSERT INTO notification_log(user_id, work_date, kind, channel, sent_at) VALUES (?, ?, ?, ?, ?)'
-        )
-        .run(userId, workDate, kind, channel, now);
+      await this.client.execute({
+        sql: 'INSERT INTO notification_log(user_id, work_date, kind, channel, sent_at) VALUES (?, ?, ?, ?, ?)',
+        args: [userId, workDate, kind, channel, now],
+      });
       return true;
     } catch {
       return false;
@@ -501,54 +535,50 @@ export class KlokDb {
   }
 
   // Report runs (idempotency)
-  public getReportRun(periodType: 'WEEK' | 'MONTH', periodKey: string): ReportRunRecord | null {
-    return (
-      (this.db
-        .prepare('SELECT * FROM report_runs WHERE period_type = ? AND period_key = ?')
-        .get(periodType, periodKey) as unknown as ReportRunRecord | undefined) ?? null
+  public async getReportRun(periodType: 'WEEK' | 'MONTH', periodKey: string): Promise<ReportRunRecord | null> {
+    return this.queryOne<ReportRunRecord>(
+      'SELECT * FROM report_runs WHERE period_type = ? AND period_key = ?',
+      [periodType, periodKey]
     );
   }
 
-  public listReportRuns(limit = 20): ReportRunRecord[] {
-    return this.db
-      .prepare('SELECT * FROM report_runs ORDER BY id DESC LIMIT ?')
-      .all(limit) as unknown as ReportRunRecord[];
+  public async listReportRuns(limit = 20): Promise<ReportRunRecord[]> {
+    return this.queryAll<ReportRunRecord>('SELECT * FROM report_runs ORDER BY id DESC LIMIT ?', [limit]);
   }
 
-  public recordReportAttempt(input: {
+  public async recordReportAttempt(input: {
     periodType: 'WEEK' | 'MONTH';
     periodKey: string;
     status: 'PENDING' | 'SENT' | 'FAILED';
     recipient: string;
     pdfSha256?: string | null;
     lastError?: string | null;
-  }): ReportRunRecord {
+  }): Promise<ReportRunRecord> {
     const now = input.status === 'SENT' ? nowInTz(this.timezone).toISO()! : null;
-    this.db
-      .prepare(
-        `INSERT INTO report_runs(period_type, period_key, status, recipient, pdf_sha256, attempts, last_error, sent_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-         ON CONFLICT(period_type, period_key) DO UPDATE SET
-           status = excluded.status,
-           recipient = excluded.recipient,
-           pdf_sha256 = COALESCE(excluded.pdf_sha256, report_runs.pdf_sha256),
-           attempts = report_runs.attempts + 1,
-           last_error = excluded.last_error,
-           sent_at = COALESCE(excluded.sent_at, report_runs.sent_at)`
-      )
-      .run(
+    await this.client.execute({
+      sql: `INSERT INTO report_runs(period_type, period_key, status, recipient, pdf_sha256, attempts, last_error, sent_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(period_type, period_key) DO UPDATE SET
+              status = excluded.status,
+              recipient = excluded.recipient,
+              pdf_sha256 = COALESCE(excluded.pdf_sha256, report_runs.pdf_sha256),
+              attempts = report_runs.attempts + 1,
+              last_error = excluded.last_error,
+              sent_at = COALESCE(excluded.sent_at, report_runs.sent_at)`,
+      args: [
         input.periodType,
         input.periodKey,
         input.status,
         input.recipient,
         input.pdfSha256 ?? null,
         input.lastError ?? null,
-        now
-      );
-    return this.getReportRun(input.periodType, input.periodKey)!;
+        now,
+      ],
+    });
+    return (await this.getReportRun(input.periodType, input.periodKey))!;
   }
 
   public close(): void {
-    this.db.close();
+    this.client.close();
   }
 }

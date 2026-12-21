@@ -1,7 +1,7 @@
 import express, { type Request, type Response } from 'express';
+import { DateTime } from 'luxon';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DateTime } from 'luxon';
 import type { AppConfig } from './config.js';
 import type { KlokDb } from './db.js';
 import type { MailerService } from './mailer.js';
@@ -40,14 +40,12 @@ export function createApp(deps: ServerDeps): express.Express {
   app.use(express.json());
   app.use(express.static(PUBLIC_DIR));
 
-  // Landing
   app.get('/', (_req: Request, res: Response) => {
     res.type('html').send(renderLandingHtml());
   });
 
-  // Health
-  app.get('/api/health', (_req: Request, res: Response) => {
-    const failedReports = db.listReportRuns(10).filter((r) => r.status === 'FAILED').length;
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const failedReports = (await db.listReportRuns(10)).filter((r) => r.status === 'FAILED').length;
     res.json({
       ok: true,
       timezone: config.timezone,
@@ -56,9 +54,21 @@ export function createApp(deps: ServerDeps): express.Express {
     });
   });
 
-  // Personal employee PWA page
-  app.get('/u/:token', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  // External wake-up trigger (e.g. GitHub Actions at 08:05 workdays on Render Free)
+  app.get('/api/cron/tick', async (req: Request, res: Response) => {
+    if (config.cronSecret) {
+      const provided = String(req.headers['x-cron-secret'] ?? req.query.secret ?? '');
+      if (provided !== config.cronSecret) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
+    const result = await scheduler.tick();
+    res.json({ ok: true, ...result });
+  });
+
+  app.get('/u/:token', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).type('text/plain').send('Persoonlijke inkloklink niet gevonden.');
       return;
@@ -66,9 +76,8 @@ export function createApp(deps: ServerDeps): express.Express {
     res.type('html').send(renderClockHtml({ employeeName: emp.name, token: emp.token }));
   });
 
-  // Personalized PWA manifest so each employee's home screen icon opens their own screen
-  app.get('/u/:token/manifest.webmanifest', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.get('/u/:token/manifest.webmanifest', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
@@ -88,9 +97,8 @@ export function createApp(deps: ServerDeps): express.Express {
     });
   });
 
-  // Personalized Windows 1-click desktop + autostart installer
-  app.get('/u/:token/install-windows.cmd', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.get('/u/:token/install-windows.cmd', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).type('text/plain').send('Niet gevonden');
       return;
@@ -102,8 +110,8 @@ export function createApp(deps: ServerDeps): express.Express {
     res.type('text/plain; charset=utf-8').send(cmd);
   });
 
-  app.get('/u/:token/uninstall-windows.cmd', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.get('/u/:token/uninstall-windows.cmd', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).type('text/plain').send('Niet gevonden');
       return;
@@ -113,19 +121,18 @@ export function createApp(deps: ServerDeps): express.Express {
     res.type('text/plain; charset=utf-8').send(cmd);
   });
 
-  // Employee API: live state
-  app.get('/api/u/:token/state', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.get('/api/u/:token/state', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
     }
-    db.sweepStaleEntries();
+    await db.sweepStaleEntries();
     const now = nowInTz(config.timezone);
     const todayIso = now.toISODate()!;
-    const openEntry = db.getOpenEntry(emp.id);
-    const todayEntries = db.getEntriesForDate(emp.id, todayIso);
-    const incompleteEntries = db.getIncompleteEntries(emp.id).map((e) => ({
+    const openEntry = await db.getOpenEntry(emp.id);
+    const todayEntries = await db.getEntriesForDate(emp.id, todayIso);
+    const incompleteEntries = (await db.getIncompleteEntries(emp.id)).map((e) => ({
       id: e.id,
       workDate: e.work_date,
       clockInLabel: formatTimeHHMM(e.clock_in_at, config.timezone),
@@ -133,7 +140,7 @@ export function createApp(deps: ServerDeps): express.Express {
 
     const weekStart = now.startOf('week').toISODate()!;
     const weekEnd = now.endOf('week').toISODate()!;
-    const weekEntries = db.getEntriesForRange(emp.id, weekStart, weekEnd);
+    const weekEntries = await db.getEntriesForRange(emp.id, weekStart, weekEnd);
     const week = buildWeekSummary(weekEntries, now.weekYear, now.weekNumber, {
       tz: config.timezone,
       weeklyContractHours: emp.weekly_hours,
@@ -170,6 +177,8 @@ export function createApp(deps: ServerDeps): express.Express {
       }
     }
 
+    const pushSubs = await db.listPushSubscriptions(emp.id);
+
     res.json({
       employee: {
         name: emp.name,
@@ -190,28 +199,28 @@ export function createApp(deps: ServerDeps): express.Express {
       incompleteEntries,
       week,
       vapidPublicKey: push.publicKey,
-      pushSubscriptionsCount: db.listPushSubscriptions(emp.id).length,
-      registeredPushEndpoints: db.listPushSubscriptions(emp.id).map((s) => s.endpoint),
+      pushSubscriptionsCount: pushSubs.length,
+      registeredPushEndpoints: pushSubs.map((s) => s.endpoint),
     });
   });
 
-  app.post('/api/u/:token/clock-in', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.post('/api/u/:token/clock-in', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
     }
-    const result = db.clockIn(emp.id);
+    const result = await db.clockIn(emp.id);
     res.json({ ok: true, ...result });
   });
 
-  app.post('/api/u/:token/clock-out', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.post('/api/u/:token/clock-out', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
     }
-    const result = db.clockOut(emp.id);
+    const result = await db.clockOut(emp.id);
     if (!result.entry) {
       res.status(400).json({ error: 'Je bent op dit moment niet ingeklokt' });
       return;
@@ -219,8 +228,8 @@ export function createApp(deps: ServerDeps): express.Express {
     res.json({ ok: true, ...result });
   });
 
-  app.post('/api/u/:token/fix-incomplete', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.post('/api/u/:token/fix-incomplete', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
@@ -231,15 +240,15 @@ export function createApp(deps: ServerDeps): express.Express {
         clockOutHHMM: string;
         note?: string;
       };
-      const updated = db.fixIncompleteEntry(emp.id, Number(entryId), String(clockOutHHMM ?? ''), note);
+      const updated = await db.fixIncompleteEntry(emp.id, Number(entryId), String(clockOutHHMM ?? ''), note);
       res.json({ ok: true, entry: updated });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fout' });
     }
   });
 
-  app.post('/api/u/:token/push/subscribe', (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+  app.post('/api/u/:token/push/subscribe', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
@@ -252,7 +261,7 @@ export function createApp(deps: ServerDeps): express.Express {
       res.status(400).json({ error: 'Ongeldige push-subscription' });
       return;
     }
-    db.savePushSubscription(emp.id, {
+    await db.savePushSubscription(emp.id, {
       endpoint,
       p256dh: keys.p256dh,
       auth: keys.auth,
@@ -261,7 +270,7 @@ export function createApp(deps: ServerDeps): express.Express {
   });
 
   app.post('/api/u/:token/push/test', async (req: Request, res: Response) => {
-    const emp = db.getEmployeeByToken(String(req.params.token));
+    const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
@@ -278,7 +287,6 @@ export function createApp(deps: ServerDeps): express.Express {
     res.json({ ok: true, ...result });
   });
 
-  // Admin middleware
   function requireAdmin(req: Request, res: Response): boolean {
     if (String(req.params.adminToken) !== adminToken) {
       res.status(404).type('text/plain').send('Niet gevonden');
@@ -293,19 +301,21 @@ export function createApp(deps: ServerDeps): express.Express {
     res.type('html').send(renderAdminHtml({ adminToken, currentMonth }));
   });
 
-  app.get('/api/admin/:adminToken/overview', (req: Request, res: Response) => {
+  app.get('/api/admin/:adminToken/overview', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    db.sweepStaleEntries();
+    await db.sweepStaleEntries();
     const now = nowInTz(config.timezone);
     const todayIso = now.toISODate()!;
     const weekStart = now.startOf('week').toISODate()!;
     const weekEnd = now.endOf('week').toISODate()!;
     const baseUrl = getBaseUrl(req, config);
 
-    const employees = db.listEmployees(true).map((emp) => {
-      const open = db.getOpenEntry(emp.id);
-      const todayEntries = db.getEntriesForDate(emp.id, todayIso);
-      const weekEntries = db.getEntriesForRange(emp.id, weekStart, weekEnd);
+    const activeEmps = await db.listEmployees(true);
+    const employees = [];
+    for (const emp of activeEmps) {
+      const open = await db.getOpenEntry(emp.id);
+      const todayEntries = await db.getEntriesForDate(emp.id, todayIso);
+      const weekEntries = await db.getEntriesForRange(emp.id, weekStart, weekEnd);
       const week = buildWeekSummary(weekEntries, now.weekYear, now.weekNumber, {
         tz: config.timezone,
         weeklyContractHours: emp.weekly_hours,
@@ -334,7 +344,7 @@ export function createApp(deps: ServerDeps): express.Express {
         }
       }
 
-      return {
+      employees.push({
         id: emp.id,
         name: emp.name,
         weeklyHours: emp.weekly_hours,
@@ -344,21 +354,21 @@ export function createApp(deps: ServerDeps): express.Express {
         todayClockIn,
         todayNetMinutes,
         weekNetMinutes: week.totalNetMinutes,
-        pushCount: db.listPushSubscriptions(emp.id).length,
-      };
-    });
+        pushCount: (await db.listPushSubscriptions(emp.id)).length,
+      });
+    }
 
     res.json({
       employees,
       settings: {
-        rinusEmail: db.getSetting('rinus_email') || config.rinusEmail,
-        autoEmailEnabled: db.getSetting('auto_email_enabled') === 'true',
+        rinusEmail: (await db.getSetting('rinus_email')) || config.rinusEmail,
+        autoEmailEnabled: (await db.getSetting('auto_email_enabled')) === 'true',
       },
-      reportRuns: db.listReportRuns(15),
+      reportRuns: await db.listReportRuns(15),
     });
   });
 
-  app.post('/api/admin/:adminToken/employees', (req: Request, res: Response) => {
+  app.post('/api/admin/:adminToken/employees', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
     const { name, email, weeklyHours } = (req.body ?? {}) as {
       name?: string;
@@ -369,7 +379,7 @@ export function createApp(deps: ServerDeps): express.Express {
       res.status(400).json({ error: 'Naam is verplicht' });
       return;
     }
-    const created = db.createEmployee({
+    const created = await db.createEmployee({
       name: name.trim(),
       email: email ?? '',
       weeklyHours: Number(weeklyHours) || 40,
@@ -377,17 +387,17 @@ export function createApp(deps: ServerDeps): express.Express {
     res.status(201).json({ ok: true, employee: created });
   });
 
-  app.post('/api/admin/:adminToken/settings', (req: Request, res: Response) => {
+  app.post('/api/admin/:adminToken/settings', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
     const { rinusEmail, autoEmailEnabled } = (req.body ?? {}) as {
       rinusEmail?: string;
       autoEmailEnabled?: boolean;
     };
     if (typeof rinusEmail === 'string') {
-      db.setSetting('rinus_email', rinusEmail.trim());
+      await db.setSetting('rinus_email', rinusEmail.trim());
     }
     if (typeof autoEmailEnabled === 'boolean') {
-      db.setSetting('auto_email_enabled', autoEmailEnabled ? 'true' : 'false');
+      await db.setSetting('auto_email_enabled', autoEmailEnabled ? 'true' : 'false');
     }
     res.json({ ok: true });
   });
@@ -405,7 +415,7 @@ export function createApp(deps: ServerDeps): express.Express {
       res.status(400).type('text/plain').send('Ongeldige maand');
       return;
     }
-    const { monthKey, monthLabel, reports } = scheduler.buildMonthReportData(year, month);
+    const { monthKey, monthLabel, reports } = await scheduler.buildMonthReportData(year, month);
     const pdf = await buildMonthReportPdf(reports, monthLabel, config.timezone);
     res.setHeader('Content-Disposition', `attachment; filename="wiscomex-uren-${monthKey}.pdf"`);
     res.type('application/pdf').send(pdf);
@@ -420,11 +430,13 @@ export function createApp(deps: ServerDeps): express.Express {
     }
     const isoYear = Number(match[1]);
     const isoWeek = Number(match[2]);
-    if (!DateTime.fromObject({ weekYear: isoYear, weekNumber: isoWeek, weekday: 1 }, { zone: config.timezone }).isValid) {
+    if (
+      !DateTime.fromObject({ weekYear: isoYear, weekNumber: isoWeek, weekday: 1 }, { zone: config.timezone }).isValid
+    ) {
       res.status(400).type('text/plain').send('Ongeldige week');
       return;
     }
-    const { weekKey, reports } = scheduler.buildWeekReportData(isoYear, isoWeek);
+    const { weekKey, reports } = await scheduler.buildWeekReportData(isoYear, isoWeek);
     const pdf = await buildWeekReportPdf(reports, weekKey, config.timezone);
     res.setHeader('Content-Disposition', `attachment; filename="wiscomex-week-${weekKey}.pdf"`);
     res.type('application/pdf').send(pdf);
