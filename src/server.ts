@@ -3,14 +3,18 @@ import { DateTime } from 'luxon';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AppConfig } from './config.js';
-import type { KlokDb } from './db.js';
-import type { MailerService } from './mailer.js';
-import { buildMonthReportPdf, buildWeekReportPdf } from './pdf.js';
+import type { EmployeeRecord, KlokDb } from './db.js';
+import { buildMonthReportPdf } from './pdf.js';
 import { isValidPushEndpoint, type PushService } from './push.js';
 import type { SchedulerService } from './scheduler.js';
-import { buildWeekSummary, calcShiftMinutes, formatTimeHHMM, nowInTz } from './time-calc.js';
+import {
+  buildMonthSummary,
+  buildWeekSummary,
+  calcDayMinutes,
+  formatTimeHHMM,
+  nowInTz,
+} from './time-calc.js';
 import { renderAdminHtml, renderClockHtml, renderLandingHtml } from './views.js';
-import { buildWindowsInstallCmd, buildWindowsUninstallCmd } from './windows-installer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -19,9 +23,9 @@ export interface ServerDeps {
   config: AppConfig;
   db: KlokDb;
   push: PushService;
-  mailer: MailerService;
   scheduler: SchedulerService;
   adminToken: string;
+  liveMailConfigured: boolean;
 }
 
 function getBaseUrl(req: Request, config: AppConfig): string {
@@ -33,8 +37,125 @@ function getBaseUrl(req: Request, config: AppConfig): string {
   return host ? `${proto}://${host}` : config.publicBaseUrl;
 }
 
+async function buildEmployeeState(
+  deps: ServerDeps,
+  emp: EmployeeRecord,
+  monthParam?: string
+) {
+  const { config, db, push } = deps;
+  const now = nowInTz(config.timezone);
+  const todayIso = now.toISODate()!;
+
+  let viewYear = now.year;
+  let viewMonth = now.month;
+  if (monthParam) {
+    const m = /^(\d{4})-(\d{2})$/.exec(monthParam);
+    if (m) {
+      const cand = DateTime.fromObject({ year: Number(m[1]), month: Number(m[2]), day: 1 }, { zone: config.timezone });
+      if (cand.isValid) {
+        viewYear = cand.year;
+        viewMonth = cand.month;
+      }
+    }
+  }
+
+  const weekStart = now.startOf('week').toISODate()!;
+  const weekEnd = now.endOf('week').toISODate()!;
+  const monthStart = DateTime.fromObject({ year: viewYear, month: viewMonth, day: 1 }, { zone: config.timezone }).toISODate()!;
+  const monthEnd = DateTime.fromObject({ year: viewYear, month: viewMonth, day: 1 }, { zone: config.timezone })
+    .endOf('month')
+    .toISODate()!;
+
+  const rangeStart = weekStart < monthStart ? weekStart : monthStart;
+  const rangeEnd = weekEnd > monthEnd ? weekEnd : monthEnd;
+
+  const bundle = await db.getEmployeeStateBundle(emp.id, rangeStart, rangeEnd, now.toISO()!);
+
+  const openEntry = bundle.entries.find((e) => e.status === 'OPEN') ?? null;
+  const todayEntries = bundle.entries.filter((e) => e.work_date === todayIso);
+  const completedToday = todayEntries.filter((e) => e.status === 'COMPLETED' && e.clock_out_at);
+  const completedTodayCalc = calcDayMinutes(completedToday, {
+    breakThresholdMin: emp.break_threshold_min,
+    breakDurationMin: emp.break_duration_min,
+  });
+
+  // Calculate clocked-out gaps already taken today before an active open shift
+  let completedGapsToday = 0;
+  const sortedCompleted = [...completedToday].sort((a, b) => a.clock_in_at.localeCompare(b.clock_in_at));
+  for (let i = 1; i < sortedCompleted.length; i++) {
+    const prevEnd = DateTime.fromISO(sortedCompleted[i - 1].clock_out_at!, { setZone: true });
+    const curStart = DateTime.fromISO(sortedCompleted[i].clock_in_at, { setZone: true });
+    const gap = Math.round(curStart.diff(prevEnd, 'minutes').minutes);
+    if (gap > 0) completedGapsToday += gap;
+  }
+  if (openEntry && sortedCompleted.length > 0) {
+    const lastEnd = DateTime.fromISO(sortedCompleted[sortedCompleted.length - 1].clock_out_at!, { setZone: true });
+    const openStart = DateTime.fromISO(openEntry.clock_in_at, { setZone: true });
+    const gap = Math.round(openStart.diff(lastEnd, 'minutes').minutes);
+    if (gap > 0) completedGapsToday += gap;
+  }
+
+  let status: 'NOT_CLOCKED_IN' | 'CLOCKED_IN' | 'CLOCKED_OUT' = 'NOT_CLOCKED_IN';
+  let clockInLabel: string | null = null;
+  let clockOutLabel: string | null = null;
+
+  if (openEntry) {
+    status = 'CLOCKED_IN';
+    clockInLabel = formatTimeHHMM(sortedCompleted[0]?.clock_in_at ?? openEntry.clock_in_at, config.timezone);
+  } else if (sortedCompleted.length > 0) {
+    status = 'CLOCKED_OUT';
+    clockInLabel = formatTimeHHMM(sortedCompleted[0].clock_in_at, config.timezone);
+    clockOutLabel = formatTimeHHMM(sortedCompleted[sortedCompleted.length - 1].clock_out_at, config.timezone);
+  }
+
+  const weekEntries = bundle.entries.filter((e) => e.work_date >= weekStart && e.work_date <= weekEnd);
+  const week = buildWeekSummary(weekEntries, now.weekYear, now.weekNumber, {
+    tz: config.timezone,
+    breakThresholdMin: emp.break_threshold_min,
+    breakDurationMin: emp.break_duration_min,
+  });
+
+  const monthEntries = bundle.entries.filter((e) => e.work_date >= monthStart && e.work_date <= monthEnd);
+  const month = buildMonthSummary(monthEntries, viewYear, viewMonth, {
+    tz: config.timezone,
+    breakThresholdMin: emp.break_threshold_min,
+    breakDurationMin: emp.break_duration_min,
+  });
+
+  return {
+    employee: {
+      name: emp.name,
+      breakThresholdMin: emp.break_threshold_min,
+      breakDurationMin: emp.break_duration_min,
+    },
+    todayIso,
+    todayLabel: now.setLocale('nl').toFormat('cccc d LLLL'),
+    status,
+    openEntry,
+    today: {
+      clockInLabel,
+      clockOutLabel,
+      grossMinutes: completedTodayCalc.grossMinutes,
+      breakMinutes: completedTodayCalc.breakMinutes,
+      netMinutes: completedTodayCalc.netMinutes,
+      priorCompletedGrossMinutes: completedTodayCalc.grossMinutes,
+      priorGapsMinutes: completedGapsToday,
+    },
+    incompleteEntries: bundle.incompleteEntries.map((e) => ({
+      id: e.id,
+      workDate: e.work_date,
+      clockInLabel: formatTimeHHMM(e.clock_in_at, config.timezone),
+    })),
+    week,
+    month,
+    vapidPublicKey: push.publicKey,
+    pushSubscriptionsCount: bundle.pushEndpoints.length,
+    registeredPushEndpoints: bundle.pushEndpoints,
+  };
+}
+
 export function createApp(deps: ServerDeps): express.Express {
-  const { config, db, push, scheduler, adminToken } = deps;
+  const { config, db, push, scheduler, adminToken, liveMailConfigured } = deps;
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json());
@@ -54,7 +175,6 @@ export function createApp(deps: ServerDeps): express.Express {
     });
   });
 
-  // External wake-up trigger (e.g. GitHub Actions at 08:05 workdays on Render Free)
   app.get('/api/cron/tick', async (req: Request, res: Response) => {
     if (config.cronSecret) {
       const provided = String(req.headers['x-cron-secret'] ?? req.query.secret ?? '');
@@ -67,6 +187,7 @@ export function createApp(deps: ServerDeps): express.Express {
     res.json({ ok: true, ...result });
   });
 
+  // Personal employee PWA page
   app.get('/u/:token', async (req: Request, res: Response) => {
     const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
@@ -97,111 +218,14 @@ export function createApp(deps: ServerDeps): express.Express {
     });
   });
 
-  app.get('/u/:token/install-windows.cmd', async (req: Request, res: Response) => {
-    const emp = await db.getEmployeeByToken(String(req.params.token));
-    if (!emp) {
-      res.status(404).type('text/plain').send('Niet gevonden');
-      return;
-    }
-    const personalUrl = `${getBaseUrl(req, config)}/u/${emp.token}`;
-    const cmd = buildWindowsInstallCmd({ employeeName: emp.name, personalUrl });
-    const safeFile = emp.name.replace(/[^a-zA-Z0-9_-]/g, '') || 'Medewerker';
-    res.setHeader('Content-Disposition', `attachment; filename="Wiscomex-Klok-${safeFile}.cmd"`);
-    res.type('text/plain; charset=utf-8').send(cmd);
-  });
-
-  app.get('/u/:token/uninstall-windows.cmd', async (req: Request, res: Response) => {
-    const emp = await db.getEmployeeByToken(String(req.params.token));
-    if (!emp) {
-      res.status(404).type('text/plain').send('Niet gevonden');
-      return;
-    }
-    const cmd = buildWindowsUninstallCmd({ employeeName: emp.name });
-    res.setHeader('Content-Disposition', `attachment; filename="Verwijder-Wiscomex-Klok.cmd"`);
-    res.type('text/plain; charset=utf-8').send(cmd);
-  });
-
   app.get('/api/u/:token/state', async (req: Request, res: Response) => {
     const emp = await db.getEmployeeByToken(String(req.params.token));
     if (!emp) {
       res.status(404).json({ error: 'Niet gevonden' });
       return;
     }
-    await db.sweepStaleEntries();
-    const now = nowInTz(config.timezone);
-    const todayIso = now.toISODate()!;
-    const openEntry = await db.getOpenEntry(emp.id);
-    const todayEntries = await db.getEntriesForDate(emp.id, todayIso);
-    const incompleteEntries = (await db.getIncompleteEntries(emp.id)).map((e) => ({
-      id: e.id,
-      workDate: e.work_date,
-      clockInLabel: formatTimeHHMM(e.clock_in_at, config.timezone),
-    }));
-
-    const weekStart = now.startOf('week').toISODate()!;
-    const weekEnd = now.endOf('week').toISODate()!;
-    const weekEntries = await db.getEntriesForRange(emp.id, weekStart, weekEnd);
-    const week = buildWeekSummary(weekEntries, now.weekYear, now.weekNumber, {
-      tz: config.timezone,
-      weeklyContractHours: emp.weekly_hours,
-      breakThresholdMin: emp.break_threshold_min,
-      breakDurationMin: emp.break_duration_min,
-    });
-
-    let status: 'NOT_CLOCKED_IN' | 'CLOCKED_IN' | 'CLOCKED_OUT' = 'NOT_CLOCKED_IN';
-    let todayGross = 0;
-    let todayBreak = 0;
-    let todayNet = 0;
-    let clockInLabel: string | null = null;
-    let clockOutLabel: string | null = null;
-
-    if (openEntry) {
-      status = 'CLOCKED_IN';
-      clockInLabel = formatTimeHHMM(openEntry.clock_in_at, config.timezone);
-    } else if (todayEntries.length > 0) {
-      const completed = todayEntries.filter((e) => e.status === 'COMPLETED' && e.clock_out_at);
-      if (completed.length > 0) {
-        status = 'CLOCKED_OUT';
-        clockInLabel = formatTimeHHMM(completed[0].clock_in_at, config.timezone);
-        clockOutLabel = formatTimeHHMM(completed[completed.length - 1].clock_out_at, config.timezone);
-        for (const e of completed) {
-          const c = calcShiftMinutes(e.clock_in_at, e.clock_out_at!, {
-            breakThresholdMin: emp.break_threshold_min,
-            breakDurationMin: emp.break_duration_min,
-            breakOverrideMin: e.break_minutes,
-          });
-          todayGross += c.grossMinutes;
-          todayBreak += c.breakMinutes;
-          todayNet += c.netMinutes;
-        }
-      }
-    }
-
-    const pushSubs = await db.listPushSubscriptions(emp.id);
-
-    res.json({
-      employee: {
-        name: emp.name,
-        weeklyHours: emp.weekly_hours,
-        breakThresholdMin: emp.break_threshold_min,
-        breakDurationMin: emp.break_duration_min,
-      },
-      todayLabel: now.setLocale('nl').toFormat('cccc d LLLL'),
-      status,
-      openEntry,
-      today: {
-        clockInLabel,
-        clockOutLabel,
-        grossMinutes: todayGross,
-        breakMinutes: todayBreak,
-        netMinutes: todayNet,
-      },
-      incompleteEntries,
-      week,
-      vapidPublicKey: push.publicKey,
-      pushSubscriptionsCount: pushSubs.length,
-      registeredPushEndpoints: pushSubs.map((s) => s.endpoint),
-    });
+    const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
+    res.json(await buildEmployeeState(deps, emp, monthParam));
   });
 
   app.post('/api/u/:token/clock-in', async (req: Request, res: Response) => {
@@ -211,7 +235,8 @@ export function createApp(deps: ServerDeps): express.Express {
       return;
     }
     const result = await db.clockIn(emp.id);
-    res.json({ ok: true, ...result });
+    const state = await buildEmployeeState(deps, emp);
+    res.json({ ok: true, ...result, state });
   });
 
   app.post('/api/u/:token/clock-out', async (req: Request, res: Response) => {
@@ -225,7 +250,68 @@ export function createApp(deps: ServerDeps): express.Express {
       res.status(400).json({ error: 'Je bent op dit moment niet ingeklokt' });
       return;
     }
-    res.json({ ok: true, ...result });
+    const state = await buildEmployeeState(deps, emp);
+    res.json({ ok: true, ...result, state });
+  });
+
+  app.post('/api/u/:token/reopen', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
+    if (!emp) {
+      res.status(404).json({ error: 'Niet gevonden' });
+      return;
+    }
+    const reopened = await db.reopenTodayShift(emp.id);
+    if (!reopened) {
+      res.status(400).json({ error: 'Geen afgeronde dienst van vandaag gevonden' });
+      return;
+    }
+    const state = await buildEmployeeState(deps, emp);
+    res.json({ ok: true, entry: reopened, state });
+  });
+
+  app.post('/api/u/:token/day', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
+    if (!emp) {
+      res.status(404).json({ error: 'Niet gevonden' });
+      return;
+    }
+    try {
+      const { workDate, clockInHHMM, clockOutHHMM, note, month } = (req.body ?? {}) as {
+        workDate?: string;
+        clockInHHMM?: string;
+        clockOutHHMM?: string;
+        note?: string;
+        month?: string;
+      };
+      const entry = await db.saveDayManual(
+        emp.id,
+        String(workDate ?? ''),
+        String(clockInHHMM ?? ''),
+        String(clockOutHHMM ?? ''),
+        note
+      );
+      const state = await buildEmployeeState(deps, emp, month);
+      res.json({ ok: true, entry, state });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fout' });
+    }
+  });
+
+  app.delete('/api/u/:token/day/:workDate', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
+    if (!emp) {
+      res.status(404).json({ error: 'Niet gevonden' });
+      return;
+    }
+    const workDate = String(req.params.workDate);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
+      res.status(400).json({ error: 'Ongeldige datum' });
+      return;
+    }
+    await db.deleteDayEntries(emp.id, workDate);
+    const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
+    const state = await buildEmployeeState(deps, emp, monthParam);
+    res.json({ ok: true, state });
   });
 
   app.post('/api/u/:token/fix-incomplete', async (req: Request, res: Response) => {
@@ -241,7 +327,8 @@ export function createApp(deps: ServerDeps): express.Express {
         note?: string;
       };
       const updated = await db.fixIncompleteEntry(emp.id, Number(entryId), String(clockOutHHMM ?? ''), note);
-      res.json({ ok: true, entry: updated });
+      const state = await buildEmployeeState(deps, emp);
+      res.json({ ok: true, entry: updated, state });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fout' });
     }
@@ -287,6 +374,7 @@ export function createApp(deps: ServerDeps): express.Express {
     res.json({ ok: true, ...result });
   });
 
+  // Admin
   function requireAdmin(req: Request, res: Response): boolean {
     if (String(req.params.adminToken) !== adminToken) {
       res.status(404).type('text/plain').send('Niet gevonden');
@@ -297,93 +385,87 @@ export function createApp(deps: ServerDeps): express.Express {
 
   app.get('/admin/:adminToken', (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    const currentMonth = nowInTz(config.timezone).toFormat('yyyy-MM');
-    res.type('html').send(renderAdminHtml({ adminToken, currentMonth }));
+    const now = nowInTz(config.timezone);
+    // In the first 10 days of a month, default the picker to the previous (just-finished) month!
+    const defaultDt = now.day <= 10 ? now.minus({ months: 1 }) : now;
+    res.type('html').send(renderAdminHtml({ adminToken, defaultMonth: defaultDt.toFormat('yyyy-MM') }));
   });
 
   app.get('/api/admin/:adminToken/overview', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    await db.sweepStaleEntries();
     const now = nowInTz(config.timezone);
     const todayIso = now.toISODate()!;
     const weekStart = now.startOf('week').toISODate()!;
     const weekEnd = now.endOf('week').toISODate()!;
     const baseUrl = getBaseUrl(req, config);
 
-    const activeEmps = await db.listEmployees(true);
-    const employees = [];
-    for (const emp of activeEmps) {
-      const open = await db.getOpenEntry(emp.id);
-      const todayEntries = await db.getEntriesForDate(emp.id, todayIso);
-      const weekEntries = await db.getEntriesForRange(emp.id, weekStart, weekEnd);
-      const week = buildWeekSummary(weekEntries, now.weekYear, now.weekNumber, {
+    const bundle = await db.getAdminOverviewBundle(weekStart, weekEnd, now.toISO()!);
+
+    const entriesByUser = new Map<number, typeof bundle.weekEntries>();
+    for (const e of bundle.weekEntries) {
+      const arr = entriesByUser.get(e.user_id) ?? [];
+      arr.push(e);
+      entriesByUser.set(e.user_id, arr);
+    }
+    const openByUser = new Map(bundle.openEntries.map((e) => [e.user_id, e]));
+
+    const employees = bundle.employees.map((emp) => {
+      const empWeek = entriesByUser.get(emp.id) ?? [];
+      const open = openByUser.get(emp.id) ?? null;
+      const todayCompleted = empWeek.filter((e) => e.work_date === todayIso && e.status === 'COMPLETED' && e.clock_out_at);
+      const todayCalc = calcDayMinutes(todayCompleted, {
+        breakThresholdMin: emp.break_threshold_min,
+        breakDurationMin: emp.break_duration_min,
+      });
+
+      const week = buildWeekSummary(empWeek, now.weekYear, now.weekNumber, {
         tz: config.timezone,
-        weeklyContractHours: emp.weekly_hours,
         breakThresholdMin: emp.break_threshold_min,
         breakDurationMin: emp.break_duration_min,
       });
 
       let todayStatus: 'NONE' | 'CLOCKED_IN' | 'CLOCKED_OUT' = 'NONE';
       let todayClockIn: string | null = null;
-      let todayNetMinutes = 0;
-
       if (open) {
         todayStatus = 'CLOCKED_IN';
         todayClockIn = formatTimeHHMM(open.clock_in_at, config.timezone);
-      } else {
-        const completed = todayEntries.filter((e) => e.status === 'COMPLETED' && e.clock_out_at);
-        if (completed.length > 0) {
-          todayStatus = 'CLOCKED_OUT';
-          for (const e of completed) {
-            todayNetMinutes += calcShiftMinutes(e.clock_in_at, e.clock_out_at!, {
-              breakThresholdMin: emp.break_threshold_min,
-              breakDurationMin: emp.break_duration_min,
-              breakOverrideMin: e.break_minutes,
-            }).netMinutes;
-          }
-        }
+      } else if (todayCompleted.length > 0) {
+        todayStatus = 'CLOCKED_OUT';
       }
 
-      employees.push({
+      return {
         id: emp.id,
         name: emp.name,
-        weeklyHours: emp.weekly_hours,
         token: emp.token,
         personalUrl: `${baseUrl}/u/${emp.token}`,
         todayStatus,
         todayClockIn,
-        todayNetMinutes,
+        todayNetMinutes: todayCalc.netMinutes,
         weekNetMinutes: week.totalNetMinutes,
-        pushCount: (await db.listPushSubscriptions(emp.id)).length,
-      });
-    }
+        pushCount: bundle.pushCounts.get(emp.id) ?? 0,
+      };
+    });
 
     res.json({
       employees,
       settings: {
-        rinusEmail: (await db.getSetting('rinus_email')) || config.rinusEmail,
-        autoEmailEnabled: (await db.getSetting('auto_email_enabled')) === 'true',
+        rinusEmail: bundle.settings.get('rinus_email') || config.rinusEmail,
+        autoEmailEnabled: config.autoEmailEnabled && bundle.settings.get('auto_email_enabled') === 'true',
+        autoEmailEnvLocked: !config.autoEmailEnabled,
+        liveMailConfigured,
       },
-      reportRuns: await db.listReportRuns(15),
+      reportRuns: bundle.reportRuns,
     });
   });
 
   app.post('/api/admin/:adminToken/employees', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    const { name, email, weeklyHours } = (req.body ?? {}) as {
-      name?: string;
-      email?: string;
-      weeklyHours?: number;
-    };
+    const { name, email } = (req.body ?? {}) as { name?: string; email?: string };
     if (!name || !name.trim()) {
       res.status(400).json({ error: 'Naam is verplicht' });
       return;
     }
-    const created = await db.createEmployee({
-      name: name.trim(),
-      email: email ?? '',
-      weeklyHours: Number(weeklyHours) || 40,
-    });
+    const created = await db.createEmployee({ name: name.trim(), email: email ?? '' });
     res.status(201).json({ ok: true, employee: created });
   });
 
@@ -402,61 +484,57 @@ export function createApp(deps: ServerDeps): express.Express {
     res.json({ ok: true });
   });
 
-  app.get('/api/admin/:adminToken/report/month/:ym.pdf', async (req: Request, res: Response) => {
+  app.post('/api/admin/:adminToken/clear-test-data', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    const match = /^(\d{4})-(\d{2})$/.exec(String(req.params.ym));
-    if (!match) {
-      res.status(400).type('text/plain').send('Gebruik formaat JJJJ-MM');
-      return;
-    }
+    await db.clearTestData();
+    res.json({ ok: true });
+  });
+
+  function parseValidMonth(raw: string): { year: number; month: number } | null {
+    const match = /^(\d{4})-(\d{2})$/.exec(raw);
+    if (!match) return null;
     const year = Number(match[1]);
     const month = Number(match[2]);
-    if (!DateTime.fromObject({ year, month, day: 1 }, { zone: config.timezone }).isValid) {
-      res.status(400).type('text/plain').send('Ongeldige maand');
+    if (!DateTime.fromObject({ year, month, day: 1 }, { zone: config.timezone }).isValid) return null;
+    return { year, month };
+  }
+
+  app.get('/api/admin/:adminToken/report/month/:ym.pdf', async (req: Request, res: Response) => {
+    if (!requireAdmin(req, res)) return;
+    const parsed = parseValidMonth(String(req.params.ym));
+    if (!parsed) {
+      res.status(400).type('text/plain').send('Ongeldige maand (gebruik JJJJ-MM)');
       return;
     }
-    const { monthKey, monthLabel, reports } = await scheduler.buildMonthReportData(year, month);
+    const { monthKey, monthLabel, reports } = await scheduler.buildMonthReportData(parsed.year, parsed.month);
     const pdf = await buildMonthReportPdf(reports, monthLabel, config.timezone);
     res.setHeader('Content-Disposition', `attachment; filename="wiscomex-uren-${monthKey}.pdf"`);
     res.type('application/pdf').send(pdf);
   });
 
-  app.get('/api/admin/:adminToken/report/week/:yw.pdf', async (req: Request, res: Response) => {
+  app.get('/api/admin/:adminToken/report/month/:ym/mailto', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    const match = /^(\d{4})-W(\d{2})$/.exec(String(req.params.yw));
-    if (!match) {
-      res.status(400).type('text/plain').send('Gebruik formaat JJJJ-WXX');
+    const parsed = parseValidMonth(String(req.params.ym));
+    if (!parsed) {
+      res.status(400).json({ error: 'Ongeldige maand' });
       return;
     }
-    const isoYear = Number(match[1]);
-    const isoWeek = Number(match[2]);
-    if (
-      !DateTime.fromObject({ weekYear: isoYear, weekNumber: isoWeek, weekday: 1 }, { zone: config.timezone }).isValid
-    ) {
-      res.status(400).type('text/plain').send('Ongeldige week');
-      return;
-    }
-    const { weekKey, reports } = await scheduler.buildWeekReportData(isoYear, isoWeek);
-    const pdf = await buildWeekReportPdf(reports, weekKey, config.timezone);
-    res.setHeader('Content-Disposition', `attachment; filename="wiscomex-week-${weekKey}.pdf"`);
-    res.type('application/pdf').send(pdf);
+    const { monthLabel, emailBody } = await scheduler.buildMonthReportData(parsed.year, parsed.month);
+    const to = (await db.getSetting('rinus_email')) || config.rinusEmail || '';
+    const subject = `Wiscomex Urenoverzicht — ${monthLabel}`;
+    const mailto = `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(emailBody)}`;
+    res.json({ ok: true, to, subject, body: emailBody, mailto });
   });
 
   app.post('/api/admin/:adminToken/report/month/:ym/send', async (req: Request, res: Response) => {
     if (!requireAdmin(req, res)) return;
-    const match = /^(\d{4})-(\d{2})$/.exec(String(req.params.ym));
-    if (!match) {
-      res.status(400).json({ error: 'Gebruik formaat JJJJ-MM' });
-      return;
-    }
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    if (!DateTime.fromObject({ year, month, day: 1 }, { zone: config.timezone }).isValid) {
+    const parsed = parseValidMonth(String(req.params.ym));
+    if (!parsed) {
       res.status(400).json({ error: 'Ongeldige maand' });
       return;
     }
-    const ok = await scheduler.sendMonthReport(year, month, true);
-    res.json({ ok });
+    const result = await scheduler.sendMonthReport(parsed.year, parsed.month, { manual: true });
+    res.json({ ok: result.sent, mode: result.mode, error: result.error });
   });
 
   return app;

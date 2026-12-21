@@ -8,7 +8,12 @@ import { createApp } from './server.js';
 async function main(): Promise<void> {
   const config = loadConfig();
   const db = new KlokDb(
-    { dbPath: config.dbPath, tursoUrl: config.tursoUrl, tursoAuthToken: config.tursoAuthToken },
+    {
+      dbPath: config.dbPath,
+      tursoUrl: config.tursoUrl,
+      tursoAuthToken: config.tursoAuthToken,
+      requireRemoteDb: config.requireRemoteDb,
+    },
     config.timezone
   );
   const { adminToken } = await db.initDefaults(config);
@@ -16,7 +21,14 @@ async function main(): Promise<void> {
   await push.init();
   const mailer = new MailerService(config);
   const scheduler = new SchedulerService(db, config, push, mailer);
-  const app = createApp({ config, db, push, mailer, scheduler, adminToken });
+  const app = createApp({
+    config,
+    db,
+    push,
+    scheduler,
+    adminToken,
+    liveMailConfigured: mailer.isLiveMailConfigured(),
+  });
 
   scheduler.start();
 

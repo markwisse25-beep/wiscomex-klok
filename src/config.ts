@@ -33,24 +33,17 @@ export interface AppConfig {
   dbPath: string;
   tursoUrl: string;
   tursoAuthToken: string;
+  requireRemoteDb: boolean;
   outboxDir: string;
   adminToken: string;
   cronSecret: string;
   seedEmployees: Array<{ name: string; email: string }>;
   autoEmailEnabled: boolean;
-  weeklyEmailEnabled: boolean;
   rinusEmail: string;
   dryRunRecipient: string;
-  adminAlertEmail: string;
   reportsStartDate: string;
-  smtp: {
-    host: string;
-    port: number;
-    secure: boolean;
-    user: string;
-    pass: string;
-    from: string;
-  };
+  resendApiKey: string;
+  mailFrom: string;
   vapidSubject: string;
   vapidPublicKey: string;
   vapidPrivateKey: string;
@@ -85,6 +78,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     (process.env.PUBLIC_BASE_URL || renderExternalUrl || `http://localhost:${port}`)
   ).replace(/\/+$/, '');
 
+  const isRender = parseBool(process.env.RENDER, false);
+  const allowLocalDb = parseBool(process.env.ALLOW_LOCAL_DB, false);
+
   return {
     port,
     publicBaseUrl: baseUrl,
@@ -92,24 +88,17 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     dbPath,
     tursoUrl: overrides.tursoUrl ?? (process.env.TURSO_DATABASE_URL ?? '').trim(),
     tursoAuthToken: overrides.tursoAuthToken ?? (process.env.TURSO_AUTH_TOKEN ?? '').trim(),
+    requireRemoteDb: overrides.requireRemoteDb ?? (isRender && !allowLocalDb),
     outboxDir: overrides.outboxDir ?? outboxDir,
-    adminToken: overrides.adminToken ?? process.env.ADMIN_TOKEN ?? '',
+    adminToken: overrides.adminToken ?? (process.env.ADMIN_TOKEN ?? '').trim(),
     cronSecret: overrides.cronSecret ?? (process.env.CRON_SECRET ?? '').trim(),
     seedEmployees: overrides.seedEmployees ?? parseSeedEmployees(process.env.SEED_EMPLOYEES),
     autoEmailEnabled: overrides.autoEmailEnabled ?? parseBool(process.env.AUTO_EMAIL_ENABLED, false),
-    weeklyEmailEnabled: overrides.weeklyEmailEnabled ?? parseBool(process.env.WEEKLY_EMAIL_ENABLED, false),
     rinusEmail: overrides.rinusEmail ?? (process.env.RINUS_EMAIL ?? '').trim(),
     dryRunRecipient: overrides.dryRunRecipient ?? (process.env.DRY_RUN_RECIPIENT ?? '').trim(),
-    adminAlertEmail: overrides.adminAlertEmail ?? (process.env.ADMIN_ALERT_EMAIL ?? '').trim(),
     reportsStartDate: overrides.reportsStartDate ?? (process.env.REPORTS_START_DATE ?? '2026-12-01').trim(),
-    smtp: overrides.smtp ?? {
-      host: (process.env.SMTP_HOST ?? '').trim(),
-      port: Number(process.env.SMTP_PORT ?? '587'),
-      secure: parseBool(process.env.SMTP_SECURE, false),
-      user: (process.env.SMTP_USER ?? '').trim(),
-      pass: (process.env.SMTP_PASS ?? '').trim(),
-      from: (process.env.SMTP_FROM ?? 'klok@wiscomex.nl').trim(),
-    },
+    resendApiKey: overrides.resendApiKey ?? (process.env.RESEND_API_KEY ?? '').trim(),
+    mailFrom: overrides.mailFrom ?? (process.env.MAIL_FROM ?? 'Wiscomex Klok <klok@wiscomex.nl>').trim(),
     vapidSubject: overrides.vapidSubject ?? (process.env.VAPID_SUBJECT ?? 'mailto:klok@wiscomex.nl').trim(),
     vapidPublicKey: overrides.vapidPublicKey ?? (process.env.VAPID_PUBLIC_KEY ?? '').trim(),
     vapidPrivateKey: overrides.vapidPrivateKey ?? (process.env.VAPID_PRIVATE_KEY ?? '').trim(),

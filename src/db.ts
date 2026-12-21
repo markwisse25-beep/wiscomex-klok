@@ -2,14 +2,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createClient, type Client, type InValue, type ResultSet } from '@libsql/client';
+import { DateTime } from 'luxon';
 import {
   DEFAULT_BREAK_DURATION_MIN,
   DEFAULT_BREAK_THRESHOLD_MIN,
   DEFAULT_WEEKLY_CONTRACT_HOURS,
   EntryStatus,
+  MAX_OPEN_SHIFT_MINUTES,
   TimeEntryRecord,
+  calcDayMinutes,
   calcShiftMinutes,
-  isEntryStale,
   nowInTz,
 } from './time-calc.js';
 import type { AppConfig } from './config.js';
@@ -36,11 +38,13 @@ export interface PushSubRecord {
   created_at: string;
 }
 
+export type ReportStatus = 'PENDING' | 'SENT' | 'FAILED' | 'OUTBOX' | 'TEST';
+
 export interface ReportRunRecord {
   id: number;
-  period_type: 'WEEK' | 'MONTH';
+  period_type: 'MONTH';
   period_key: string;
-  status: 'PENDING' | 'SENT' | 'FAILED';
+  status: ReportStatus;
   recipient: string;
   pdf_sha256: string | null;
   attempts: number;
@@ -73,17 +77,32 @@ function toPlainRows<T>(res: ResultSet): T[] {
   });
 }
 
+function parseHHMM(raw: string): { hour: number; minute: number } {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+  if (!match) throw new Error('Gebruik tijdformaat UU:MM (bijv. 08:00)');
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
+    throw new Error('Ongeldige tijd');
+  }
+  return { hour, minute };
+}
+
 export class KlokDb {
   public readonly client: Client;
   public readonly timezone: string;
   private readonly isLocalFile: boolean;
 
   constructor(
-    dbPathOrOpts: string | { dbPath: string; tursoUrl?: string; tursoAuthToken?: string },
+    dbPathOrOpts: string | { dbPath: string; tursoUrl?: string; tursoAuthToken?: string; requireRemoteDb?: boolean },
     timezone = 'Europe/Amsterdam'
   ) {
     this.timezone = timezone;
     const opts = typeof dbPathOrOpts === 'string' ? { dbPath: dbPathOrOpts } : dbPathOrOpts;
+
+    if (opts.requireRemoteDb && !opts.tursoUrl) {
+      throw new Error('TURSO_DATABASE_URL ontbreekt in productieomgeving (voorkomt dataverlies bij herstart).');
+    }
 
     if (opts.tursoUrl) {
       this.isLocalFile = false;
@@ -162,9 +181,9 @@ export class KlokDb {
 
       CREATE TABLE IF NOT EXISTS report_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        period_type TEXT NOT NULL CHECK(period_type IN ('WEEK','MONTH')),
+        period_type TEXT NOT NULL,
         period_key TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('PENDING','SENT','FAILED')),
+        status TEXT NOT NULL,
         recipient TEXT NOT NULL,
         pdf_sha256 TEXT,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -193,6 +212,9 @@ export class KlokDb {
       adminToken = `admin-${crypto.randomBytes(10).toString('hex')}`;
       await this.setSetting('admin_token', adminToken);
     } else if (config.adminToken) {
+      if (config.adminToken.includes('/')) {
+        throw new Error('ADMIN_TOKEN mag geen "/" bevatten (kies een hex-code of letters/cijfers).');
+      }
       await this.setSetting('admin_token', config.adminToken);
     }
 
@@ -270,50 +292,19 @@ export class KlokDb {
     return this.queryOne<EmployeeRecord>('SELECT * FROM employees WHERE token = ? AND active = 1', [token]);
   }
 
-  public async updateEmployee(
-    id: number,
-    patch: Partial<{
-      name: string;
-      email: string;
-      weekly_hours: number;
-      break_duration_min: number;
-      reminder_time: string;
-      active: number;
-    }>
-  ): Promise<EmployeeRecord | null> {
-    const current = await this.getEmployeeById(id);
-    if (!current) return null;
-    await this.client.execute({
-      sql: `UPDATE employees
-            SET name = ?, email = ?, weekly_hours = ?, break_duration_min = ?, reminder_time = ?, active = ?
-            WHERE id = ?`,
-      args: [
-        patch.name ?? current.name,
-        patch.email ?? current.email,
-        patch.weekly_hours ?? current.weekly_hours,
-        patch.break_duration_min ?? current.break_duration_min,
-        patch.reminder_time ?? current.reminder_time,
-        patch.active ?? current.active,
-        id,
-      ],
-    });
-    return this.getEmployeeById(id);
-  }
-
+  /** Single SQL UPDATE instead of N+1 JS loop */
   public async sweepStaleEntries(nowIso?: string): Promise<number> {
     const now = nowInTz(this.timezone, nowIso);
-    const openEntries = await this.queryAll<TimeEntryRecord>("SELECT * FROM time_entries WHERE status = 'OPEN'");
-    let count = 0;
-    for (const entry of openEntries) {
-      if (isEntryStale(entry, now)) {
-        await this.client.execute({
-          sql: "UPDATE time_entries SET status = 'INCOMPLETE' WHERE id = ? AND status = 'OPEN'",
-          args: [entry.id],
-        });
-        count += 1;
-      }
-    }
-    return count;
+    const today = now.toISODate()!;
+    const cutoffIso = now.minus({ minutes: MAX_OPEN_SHIFT_MINUTES }).toUTC().toISO()!;
+    const res = await this.client.execute({
+      sql: `UPDATE time_entries
+            SET status = 'INCOMPLETE'
+            WHERE status = 'OPEN'
+              AND (work_date < ? OR datetime(clock_in_at) < datetime(?))`,
+      args: [today, cutoffIso],
+    });
+    return res.rowsAffected;
   }
 
   public async getOpenEntry(userId: number): Promise<TimeEntryRecord | null> {
@@ -327,6 +318,13 @@ export class KlokDb {
     return this.queryAll<TimeEntryRecord>(
       'SELECT * FROM time_entries WHERE user_id = ? AND work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC',
       [userId, startDate, endDate]
+    );
+  }
+
+  public async getAllEntriesForRange(startDate: string, endDate: string): Promise<TimeEntryRecord[]> {
+    return this.queryAll<TimeEntryRecord>(
+      'SELECT * FROM time_entries WHERE work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC',
+      [startDate, endDate]
     );
   }
 
@@ -344,28 +342,132 @@ export class KlokDb {
     );
   }
 
-  public async clockIn(userId: number, nowIso?: string): Promise<{ entry: TimeEntryRecord; alreadyOpen: boolean }> {
-    await this.sweepStaleEntries(nowIso);
-    const existingOpen = await this.getOpenEntry(userId);
-    if (existingOpen) {
-      return { entry: existingOpen, alreadyOpen: true };
+  /** Batched employee state fetch: 1 Turso roundtrip instead of 7! */
+  public async getEmployeeStateBundle(
+    userId: number,
+    rangeStart: string,
+    rangeEnd: string,
+    nowIso?: string
+  ): Promise<{
+    entries: TimeEntryRecord[];
+    incompleteEntries: TimeEntryRecord[];
+    pushEndpoints: string[];
+  }> {
+    const now = nowInTz(this.timezone, nowIso);
+    const today = now.toISODate()!;
+    const cutoffIso = now.minus({ minutes: MAX_OPEN_SHIFT_MINUTES }).toUTC().toISO()!;
+
+    const results = await this.client.batch(
+      [
+        {
+          sql: `UPDATE time_entries SET status = 'INCOMPLETE'
+                WHERE user_id = ? AND status = 'OPEN' AND (work_date < ? OR datetime(clock_in_at) < datetime(?))`,
+          args: [userId, today, cutoffIso],
+        },
+        {
+          sql: 'SELECT * FROM time_entries WHERE user_id = ? AND work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC',
+          args: [userId, rangeStart, rangeEnd],
+        },
+        {
+          sql: "SELECT * FROM time_entries WHERE user_id = ? AND status = 'INCOMPLETE' ORDER BY work_date DESC",
+          args: [userId],
+        },
+        {
+          sql: 'SELECT endpoint FROM push_subscriptions WHERE user_id = ?',
+          args: [userId],
+        },
+      ],
+      'write'
+    );
+
+    return {
+      entries: toPlainRows<TimeEntryRecord>(results[1]),
+      incompleteEntries: toPlainRows<TimeEntryRecord>(results[2]),
+      pushEndpoints: toPlainRows<{ endpoint: string }>(results[3]).map((r) => r.endpoint),
+    };
+  }
+
+  /** Batched admin overview fetch: 1 Turso roundtrip regardless of employee count! */
+  public async getAdminOverviewBundle(
+    weekStart: string,
+    weekEnd: string,
+    nowIso?: string
+  ): Promise<{
+    employees: EmployeeRecord[];
+    weekEntries: TimeEntryRecord[];
+    openEntries: TimeEntryRecord[];
+    pushCounts: Map<number, number>;
+    settings: Map<string, string>;
+    reportRuns: ReportRunRecord[];
+  }> {
+    const now = nowInTz(this.timezone, nowIso);
+    const today = now.toISODate()!;
+    const cutoffIso = now.minus({ minutes: MAX_OPEN_SHIFT_MINUTES }).toUTC().toISO()!;
+
+    const results = await this.client.batch(
+      [
+        {
+          sql: `UPDATE time_entries SET status = 'INCOMPLETE'
+                WHERE status = 'OPEN' AND (work_date < ? OR datetime(clock_in_at) < datetime(?))`,
+          args: [today, cutoffIso],
+        },
+        { sql: 'SELECT * FROM employees WHERE active = 1 ORDER BY id ASC', args: [] },
+        {
+          sql: 'SELECT * FROM time_entries WHERE work_date >= ? AND work_date <= ? ORDER BY clock_in_at ASC',
+          args: [weekStart, weekEnd],
+        },
+        { sql: "SELECT * FROM time_entries WHERE status = 'OPEN'", args: [] },
+        { sql: 'SELECT user_id, COUNT(*) as c FROM push_subscriptions GROUP BY user_id', args: [] },
+        { sql: 'SELECT key, value FROM settings', args: [] },
+        { sql: 'SELECT * FROM report_runs ORDER BY id DESC LIMIT 15', args: [] },
+      ],
+      'write'
+    );
+
+    const pushCounts = new Map<number, number>();
+    for (const r of toPlainRows<{ user_id: number; c: number }>(results[4])) {
+      pushCounts.set(Number(r.user_id), Number(r.c));
+    }
+    const settings = new Map<string, string>();
+    for (const r of toPlainRows<{ key: string; value: string }>(results[5])) {
+      settings.set(r.key, r.value);
     }
 
+    return {
+      employees: toPlainRows<EmployeeRecord>(results[1]),
+      weekEntries: toPlainRows<TimeEntryRecord>(results[2]),
+      openEntries: toPlainRows<TimeEntryRecord>(results[3]),
+      pushCounts,
+      settings,
+      reportRuns: toPlainRows<ReportRunRecord>(results[6]),
+    };
+  }
+
+  /** Atomic clock-in: safe under simultaneous double clicks */
+  public async clockIn(userId: number, nowIso?: string): Promise<{ entry: TimeEntryRecord; alreadyOpen: boolean }> {
+    await this.sweepStaleEntries(nowIso);
     const now = nowInTz(this.timezone, nowIso);
     const workDate = now.toISODate()!;
     const iso = now.toISO()!;
-    const res = await this.client.execute({
-      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, status)
-            VALUES (?, ?, ?, 'OPEN')`,
-      args: [userId, workDate, iso],
-    });
 
-    const created = (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
-      Number(res.lastInsertRowid),
-    ]))!;
-    return { entry: created, alreadyOpen: false };
+    try {
+      const res = await this.client.execute({
+        sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, status)
+              VALUES (?, ?, ?, 'OPEN')`,
+        args: [userId, workDate, iso],
+      });
+      const created = (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+        Number(res.lastInsertRowid),
+      ]))!;
+      return { entry: created, alreadyOpen: false };
+    } catch {
+      const existing = await this.getOpenEntry(userId);
+      if (existing) return { entry: existing, alreadyOpen: true };
+      throw new Error('Kon niet inklokken');
+    }
   }
 
+  /** Clock-out with day-level break recalculation */
   public async clockOut(
     userId: number,
     nowIso?: string
@@ -381,22 +483,58 @@ export class KlokDb {
     }
     const now = nowInTz(this.timezone, nowIso);
     const clockOutIso = now.toISO()!;
-    const calc = calcShiftMinutes(open.clock_in_at, clockOutIso, {
+
+    const updateRes = await this.client.execute({
+      sql: `UPDATE time_entries
+            SET clock_out_at = ?, status = 'COMPLETED'
+            WHERE id = ? AND status = 'OPEN'`,
+      args: [clockOutIso, open.id],
+    });
+    if (updateRes.rowsAffected === 0) {
+      return { entry: null, calc: null };
+    }
+
+    const dayEntries = await this.getEntriesForDate(userId, open.work_date);
+    const completed = dayEntries.filter((e) => e.status === 'COMPLETED' && e.clock_out_at);
+    const dayCalc = calcDayMinutes(completed, {
       breakThresholdMin: emp.break_threshold_min,
       breakDurationMin: emp.break_duration_min,
     });
 
     await this.client.execute({
-      sql: `UPDATE time_entries
-            SET clock_out_at = ?, break_minutes = ?, status = 'COMPLETED'
-            WHERE id = ? AND status = 'OPEN'`,
-      args: [clockOutIso, calc.breakMinutes, open.id],
+      sql: 'UPDATE time_entries SET break_minutes = ? WHERE id = ?',
+      args: [dayCalc.breakMinutes, open.id],
     });
 
     const updated = await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [open.id]);
-    return { entry: updated, calc };
+    return { entry: updated, calc: dayCalc };
   }
 
+  /** Undo accidental clock-out today: reopens the most recent completed shift of today */
+  public async reopenTodayShift(userId: number, nowIso?: string): Promise<TimeEntryRecord | null> {
+    await this.sweepStaleEntries(nowIso);
+    if (await this.getOpenEntry(userId)) {
+      return this.getOpenEntry(userId);
+    }
+    const today = nowInTz(this.timezone, nowIso).toISODate()!;
+    const latest = await this.queryOne<TimeEntryRecord>(
+      `SELECT * FROM time_entries
+       WHERE user_id = ? AND work_date = ? AND status = 'COMPLETED'
+       ORDER BY clock_in_at DESC LIMIT 1`,
+      [userId, today]
+    );
+    if (!latest) return null;
+
+    await this.client.execute({
+      sql: `UPDATE time_entries
+            SET clock_out_at = NULL, break_minutes = NULL, status = 'OPEN'
+            WHERE id = ? AND status = 'COMPLETED'`,
+      args: [latest.id],
+    });
+    return this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [latest.id]);
+  }
+
+  /** Fix an incomplete shift (forgot to clock out) */
   public async fixIncompleteEntry(
     userId: number,
     entryId: number,
@@ -409,28 +547,13 @@ export class KlokDb {
       userId,
     ]);
 
-    if (!emp || !entry) {
-      throw new Error('Dienst niet gevonden');
-    }
-    if (entry.status !== 'INCOMPLETE') {
-      throw new Error('Alleen onvolledige diensten kunnen worden aangevuld');
-    }
+    if (!emp || !entry) throw new Error('Dienst niet gevonden');
+    if (entry.status !== 'INCOMPLETE') throw new Error('Alleen onvolledige diensten kunnen worden aangevuld');
 
-    const match = /^(\d{1,2}):(\d{2})$/.exec(clockOutHHMM.trim());
-    if (!match) {
-      throw new Error('Gebruik tijdformaat UU:MM (bijv. 17:00)');
-    }
-    const hour = Number(match[1]);
-    const minute = Number(match[2]);
-    if (hour < 0 || hour > 23 || minute < 0 || minute > 59) {
-      throw new Error('Ongeldige tijd');
-    }
-
+    const { hour, minute } = parseHHMM(clockOutHHMM);
     const start = nowInTz(this.timezone, entry.clock_in_at);
     const clockOutDt = start.set({ hour, minute, second: 0, millisecond: 0 });
-    if (clockOutDt <= start) {
-      throw new Error('Uitkloktijd moet na de inkloktijd liggen');
-    }
+    if (clockOutDt <= start) throw new Error('Uitkloktijd moet na de inkloktijd liggen');
 
     const clockOutIso = clockOutDt.toISO()!;
     const calc = calcShiftMinutes(entry.clock_in_at, clockOutIso, {
@@ -449,12 +572,83 @@ export class KlokDb {
     return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [entry.id]))!;
   }
 
+  /** Click-to-edit any workday (fix wrong clock-in/out, enter missed day) */
+  public async saveDayManual(
+    userId: number,
+    workDate: string,
+    clockInHHMM: string,
+    clockOutHHMM: string,
+    note?: string
+  ): Promise<TimeEntryRecord> {
+    const emp = await this.getEmployeeById(userId);
+    if (!emp) throw new Error('Medewerker niet gevonden');
+
+    const dayDt = DateTime.fromISO(workDate, { zone: this.timezone });
+    if (!dayDt.isValid || !/^\d{4}-\d{2}-\d{2}$/.test(workDate)) {
+      throw new Error('Ongeldige datum');
+    }
+
+    const inTime = parseHHMM(clockInHHMM);
+    const outTime = parseHHMM(clockOutHHMM);
+    const startDt = dayDt.set({ hour: inTime.hour, minute: inTime.minute, second: 0, millisecond: 0 });
+    const endDt = dayDt.set({ hour: outTime.hour, minute: outTime.minute, second: 0, millisecond: 0 });
+    if (endDt <= startDt) {
+      throw new Error('Uitkloktijd moet na de inkloktijd liggen');
+    }
+
+    const startIso = startDt.toISO()!;
+    const endIso = endDt.toISO()!;
+    const calc = calcShiftMinutes(startIso, endIso, {
+      breakThresholdMin: emp.break_threshold_min,
+      breakDurationMin: emp.break_duration_min,
+    });
+
+    const cleanNote = (note ?? 'Aangepast').trim() || null;
+
+    await this.client.batch(
+      [
+        { sql: 'DELETE FROM time_entries WHERE user_id = ? AND work_date = ?', args: [userId, workDate] },
+        {
+          sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
+                VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?)`,
+          args: [userId, workDate, startIso, endIso, calc.breakMinutes, cleanNote],
+        },
+      ],
+      'write'
+    );
+
+    const rows = await this.getEntriesForDate(userId, workDate);
+    return rows[0];
+  }
+
+  /** Delete all entries for one workday (e.g. accidental test clock-in) */
+  public async deleteDayEntries(userId: number, workDate: string): Promise<number> {
+    const res = await this.client.execute({
+      sql: 'DELETE FROM time_entries WHERE user_id = ? AND work_date = ?',
+      args: [userId, workDate],
+    });
+    return res.rowsAffected;
+  }
+
+  /** Clear all test hours/logs while keeping employees, links & push subscriptions intact */
+  public async clearTestData(): Promise<void> {
+    await this.client.batch(
+      [
+        { sql: 'DELETE FROM time_entries', args: [] },
+        { sql: 'DELETE FROM notification_log', args: [] },
+        { sql: 'DELETE FROM report_runs', args: [] },
+      ],
+      'write'
+    );
+  }
+
   public async insertCompletedEntryForTest(input: {
     userId: number;
     workDate: string;
     clockInIso: string;
     clockOutIso: string;
     breakMinutes?: number | null;
+    breakOverridden?: number;
     status?: EntryStatus;
     note?: string | null;
   }): Promise<TimeEntryRecord> {
@@ -465,14 +659,15 @@ export class KlokDb {
       breakOverrideMin: input.breakMinutes,
     });
     const res = await this.client.execute({
-      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, break_overridden, status, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
         input.userId,
         input.workDate,
         input.clockInIso,
         input.clockOutIso,
         calc.breakMinutes,
+        input.breakOverridden ?? (input.breakMinutes !== undefined && input.breakMinutes !== null ? 1 : 0),
         input.status ?? 'COMPLETED',
         input.note ?? null,
       ],
@@ -534,30 +729,51 @@ export class KlokDb {
     }
   }
 
-  // Report runs (idempotency)
-  public async getReportRun(periodType: 'WEEK' | 'MONTH', periodKey: string): Promise<ReportRunRecord | null> {
+  // Report runs (atomic claim + distinct statuses so OUTBOX/TEST never block real SENT)
+  public async getReportRun(periodType: 'MONTH', periodKey: string): Promise<ReportRunRecord | null> {
     return this.queryOne<ReportRunRecord>(
       'SELECT * FROM report_runs WHERE period_type = ? AND period_key = ?',
       [periodType, periodKey]
     );
   }
 
-  public async listReportRuns(limit = 20): Promise<ReportRunRecord[]> {
+  public async listReportRuns(limit = 50): Promise<ReportRunRecord[]> {
     return this.queryAll<ReportRunRecord>('SELECT * FROM report_runs ORDER BY id DESC LIMIT ?', [limit]);
   }
 
-  public async recordReportAttempt(input: {
-    periodType: 'WEEK' | 'MONTH';
+  /**
+   * Atomically claims a month for automatic sending across multiple instances.
+   * Returns true only if this caller won the claim.
+   */
+  public async claimAutoReport(periodKey: string, recipient: string): Promise<boolean> {
+    const insertRes = await this.client.execute({
+      sql: `INSERT OR IGNORE INTO report_runs(period_type, period_key, status, recipient, attempts)
+            VALUES ('MONTH', ?, 'PENDING', ?, 0)`,
+      args: [periodKey, recipient],
+    });
+    if (insertRes.rowsAffected === 1) return true;
+
+    const retryRes = await this.client.execute({
+      sql: `UPDATE report_runs
+            SET status = 'PENDING', recipient = ?, last_error = NULL
+            WHERE period_type = 'MONTH' AND period_key = ?
+              AND ((status = 'FAILED' AND attempts < 3) OR status IN ('OUTBOX', 'TEST'))`,
+      args: [recipient, periodKey],
+    });
+    return retryRes.rowsAffected === 1;
+  }
+
+  public async recordReportResult(input: {
     periodKey: string;
-    status: 'PENDING' | 'SENT' | 'FAILED';
+    status: ReportStatus;
     recipient: string;
     pdfSha256?: string | null;
     lastError?: string | null;
   }): Promise<ReportRunRecord> {
-    const now = input.status === 'SENT' ? nowInTz(this.timezone).toISO()! : null;
+    const sentAt = input.status === 'SENT' ? nowInTz(this.timezone).toISO()! : null;
     await this.client.execute({
       sql: `INSERT INTO report_runs(period_type, period_key, status, recipient, pdf_sha256, attempts, last_error, sent_at)
-            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+            VALUES ('MONTH', ?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT(period_type, period_key) DO UPDATE SET
               status = excluded.status,
               recipient = excluded.recipient,
@@ -566,16 +782,15 @@ export class KlokDb {
               last_error = excluded.last_error,
               sent_at = COALESCE(excluded.sent_at, report_runs.sent_at)`,
       args: [
-        input.periodType,
         input.periodKey,
         input.status,
         input.recipient,
         input.pdfSha256 ?? null,
         input.lastError ?? null,
-        now,
+        sentAt,
       ],
     });
-    return (await this.getReportRun(input.periodType, input.periodKey))!;
+    return (await this.getReportRun('MONTH', input.periodKey))!;
   }
 
   public close(): void {

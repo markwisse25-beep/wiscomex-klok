@@ -1,7 +1,7 @@
 import { DateTime } from 'luxon';
 
 export const DEFAULT_TIMEZONE = 'Europe/Amsterdam';
-export const DEFAULT_BREAK_THRESHOLD_MIN = 330; // 5,5 uur
+export const DEFAULT_BREAK_THRESHOLD_MIN = 330; // 5u30
 export const DEFAULT_BREAK_DURATION_MIN = 60; // 60 min
 export const DEFAULT_WEEKLY_CONTRACT_HOURS = 40;
 export const MAX_OPEN_SHIFT_MINUTES = 14 * 60; // 14 uur
@@ -41,7 +41,7 @@ export interface DayRow {
 }
 
 export interface WeekSummary {
-  weekKey: string; // e.g. 2026-W52
+  weekKey: string;
   isoYear: number;
   isoWeek: number;
   startDate: string;
@@ -51,9 +51,6 @@ export interface WeekSummary {
   totalGrossMinutes: number;
   totalBreakMinutes: number;
   totalNetMinutes: number;
-  contractMinutes: number;
-  overtimeMinutes: number;
-  saldoMinutes: number;
   incompleteCount: number;
 }
 
@@ -68,13 +65,6 @@ export interface MonthSummary {
   totalBreakMinutes: number;
   totalNetMinutes: number;
   incompleteCount: number;
-  completedWeeks: Array<{
-    weekKey: string;
-    totalNetMinutes: number;
-    contractMinutes: number;
-    overtimeMinutes: number;
-    saldoMinutes: number;
-  }>;
 }
 
 const NL_DAYS = ['', 'ma', 'di', 'wo', 'do', 'vr', 'za', 'zo'];
@@ -109,19 +99,17 @@ export function formatMinutes(totalMinutes: number): string {
   return `${sign}${h}:${String(m).padStart(2, '0')}`;
 }
 
-export function formatMinutesVerbose(totalMinutes: number): string {
-  const sign = totalMinutes < 0 ? '-' : '';
-  const abs = Math.abs(Math.round(totalMinutes));
-  const h = Math.floor(abs / 60);
-  const m = abs % 60;
-  return `${sign}${h}u ${String(m).padStart(2, '0')}m`;
-}
-
 export function formatTimeHHMM(iso: string | null, tz = DEFAULT_TIMEZONE): string | null {
   if (!iso) return null;
   const dt = DateTime.fromISO(iso, { setZone: true }).setZone(tz);
   if (!dt.isValid) return null;
   return dt.toFormat('HH:mm');
+}
+
+export function calcGrossMinutes(clockInIso: string, clockOutIso: string): number {
+  const start = DateTime.fromISO(clockInIso, { setZone: true });
+  const end = DateTime.fromISO(clockOutIso, { setZone: true });
+  return Math.max(0, Math.round(end.diff(start, 'minutes').minutes));
 }
 
 export function calcShiftMinutes(
@@ -133,11 +121,7 @@ export function calcShiftMinutes(
     breakOverrideMin?: number | null;
   } = {}
 ): CalculatedMinutes {
-  const start = DateTime.fromISO(clockInIso, { setZone: true });
-  const end = DateTime.fromISO(clockOutIso, { setZone: true });
-  const rawMinutes = end.diff(start, 'minutes').minutes;
-  const grossMinutes = Math.max(0, Math.round(rawMinutes));
-
+  const grossMinutes = calcGrossMinutes(clockInIso, clockOutIso);
   const threshold = opts.breakThresholdMin ?? DEFAULT_BREAK_THRESHOLD_MIN;
   const defaultBreak = opts.breakDurationMin ?? DEFAULT_BREAK_DURATION_MIN;
 
@@ -150,8 +134,74 @@ export function calcShiftMinutes(
     breakMinutes = 0;
   }
 
-  const netMinutes = Math.max(0, grossMinutes - breakMinutes);
-  return { grossMinutes, breakMinutes, netMinutes };
+  return {
+    grossMinutes,
+    breakMinutes,
+    netMinutes: Math.max(0, grossMinutes - breakMinutes),
+  };
+}
+
+/**
+ * Day-level break calculation:
+ * - Sums gross minutes across all completed shifts on the same workday.
+ * - Counts clocked-out gaps between shifts on that day as break already taken.
+ * - If total gross > threshold (5u30), deducts remaining automatic break up to 60 min (never negative).
+ *   Example: 08:00–12:00 + 12:01–17:00 = 539 gross, 1m gap -> 59m deducted -> 480m (8:00 net).
+ *   Example: 08:00–12:00 + 13:00–17:00 = 480 gross, 60m gap -> 0m extra deducted -> 480m (8:00 net).
+ */
+export function calcDayMinutes(
+  completedShifts: Array<Pick<TimeEntryRecord, 'clock_in_at' | 'clock_out_at' | 'break_minutes' | 'break_overridden'>>,
+  opts: {
+    breakThresholdMin?: number;
+    breakDurationMin?: number;
+  } = {}
+): CalculatedMinutes {
+  const valid = completedShifts
+    .filter((s) => Boolean(s.clock_out_at))
+    .sort((a, b) => a.clock_in_at.localeCompare(b.clock_in_at));
+
+  if (valid.length === 0) {
+    return { grossMinutes: 0, breakMinutes: 0, netMinutes: 0 };
+  }
+
+  const threshold = opts.breakThresholdMin ?? DEFAULT_BREAK_THRESHOLD_MIN;
+  const defaultBreak = opts.breakDurationMin ?? DEFAULT_BREAK_DURATION_MIN;
+
+  let totalGross = 0;
+  let gapMinutes = 0;
+  let explicitOverrideSum = 0;
+  let hasExplicitOverride = false;
+
+  for (let i = 0; i < valid.length; i++) {
+    const cur = valid[i];
+    totalGross += calcGrossMinutes(cur.clock_in_at, cur.clock_out_at!);
+    if (cur.break_overridden && cur.break_minutes !== null) {
+      hasExplicitOverride = true;
+      explicitOverrideSum += Math.max(0, Math.round(cur.break_minutes));
+    }
+    if (i > 0) {
+      const prevEnd = DateTime.fromISO(valid[i - 1].clock_out_at!, { setZone: true });
+      const curStart = DateTime.fromISO(cur.clock_in_at, { setZone: true });
+      const gap = Math.round(curStart.diff(prevEnd, 'minutes').minutes);
+      if (gap > 0) gapMinutes += gap;
+    }
+  }
+
+  let breakMinutes: number;
+  if (hasExplicitOverride) {
+    breakMinutes = Math.min(totalGross, explicitOverrideSum);
+  } else if (totalGross > threshold) {
+    const remainingAutoBreak = Math.max(0, defaultBreak - gapMinutes);
+    breakMinutes = Math.min(totalGross, remainingAutoBreak);
+  } else {
+    breakMinutes = 0;
+  }
+
+  return {
+    grossMinutes: totalGross,
+    breakMinutes,
+    netMinutes: Math.max(0, totalGross - breakMinutes),
+  };
 }
 
 export function isEntryStale(
@@ -162,11 +212,10 @@ export function isEntryStale(
   const today = now.toISODate()!;
   if (entry.work_date < today) return true;
   const start = DateTime.fromISO(entry.clock_in_at, { setZone: true });
-  const elapsedMin = now.diff(start, 'minutes').minutes;
-  return elapsedMin > MAX_OPEN_SHIFT_MINUTES;
+  return now.diff(start, 'minutes').minutes > MAX_OPEN_SHIFT_MINUTES;
 }
 
-function buildDayRow(
+export function buildDayRow(
   dt: DateTime,
   dayEntries: TimeEntryRecord[],
   tz: string,
@@ -193,37 +242,17 @@ function buildDayRow(
     };
   }
 
-  // Primary entry (sorted chronologically)
   const sorted = [...dayEntries].sort((a, b) => a.clock_in_at.localeCompare(b.clock_in_at));
   const first = sorted[0];
   const last = sorted[sorted.length - 1];
 
+  const completed = sorted.filter((e) => e.status === 'COMPLETED' && e.clock_out_at);
+  const calc = calcDayMinutes(completed, { breakThresholdMin, breakDurationMin });
+
   const hasIncomplete = sorted.some((e) => e.status === 'INCOMPLETE');
   const hasOpen = sorted.some((e) => e.status === 'OPEN');
 
-  let grossMinutes = 0;
-  let breakMinutes = 0;
-  let netMinutes = 0;
-
-  for (const entry of sorted) {
-    if (entry.status === 'COMPLETED' && entry.clock_out_at) {
-      const calc = calcShiftMinutes(entry.clock_in_at, entry.clock_out_at, {
-        breakThresholdMin,
-        breakDurationMin,
-        breakOverrideMin: entry.break_minutes,
-      });
-      grossMinutes += calc.grossMinutes;
-      breakMinutes += calc.breakMinutes;
-      netMinutes += calc.netMinutes;
-    }
-  }
-
-  const status: DayRow['status'] = hasIncomplete
-    ? 'INCOMPLETE'
-    : hasOpen
-      ? 'OPEN'
-      : 'COMPLETED';
-
+  const status: DayRow['status'] = hasIncomplete ? 'INCOMPLETE' : hasOpen ? 'OPEN' : 'COMPLETED';
   const notes = sorted.map((e) => e.note).filter(Boolean).join('; ') || null;
 
   return {
@@ -233,9 +262,9 @@ function buildDayRow(
     status,
     clockInLabel: formatTimeHHMM(first.clock_in_at, tz),
     clockOutLabel: last.clock_out_at ? formatTimeHHMM(last.clock_out_at, tz) : null,
-    grossMinutes,
-    breakMinutes,
-    netMinutes,
+    grossMinutes: calc.grossMinutes,
+    breakMinutes: calc.breakMinutes,
+    netMinutes: calc.netMinutes,
     entryId: first.id,
     note: notes,
   };
@@ -247,13 +276,11 @@ export function buildWeekSummary(
   isoWeek: number,
   opts: {
     tz?: string;
-    weeklyContractHours?: number;
     breakThresholdMin?: number;
     breakDurationMin?: number;
   } = {}
 ): WeekSummary {
   const tz = opts.tz ?? DEFAULT_TIMEZONE;
-  const weeklyContractHours = opts.weeklyContractHours ?? DEFAULT_WEEKLY_CONTRACT_HOURS;
   const breakThresholdMin = opts.breakThresholdMin ?? DEFAULT_BREAK_THRESHOLD_MIN;
   const breakDurationMin = opts.breakDurationMin ?? DEFAULT_BREAK_DURATION_MIN;
 
@@ -270,9 +297,7 @@ export function buildWeekSummary(
   const rows: DayRow[] = [];
   for (let i = 0; i < 7; i++) {
     const d = weekStart.plus({ days: i });
-    const isoDate = d.toISODate()!;
-    const dayEntries = byDate.get(isoDate) ?? [];
-    // Always show Mon-Fri (empty row if not worked); show Sat/Sun only if there are entries
+    const dayEntries = byDate.get(d.toISODate()!) ?? [];
     if (d.weekday <= 5 || dayEntries.length > 0) {
       rows.push(buildDayRow(d, dayEntries, tz, breakThresholdMin, breakDurationMin));
     }
@@ -296,10 +321,6 @@ export function buildWeekSummary(
     }
   }
 
-  const contractMinutes = Math.round(weeklyContractHours * 60);
-  const saldoMinutes = totalNetMinutes - contractMinutes;
-  const overtimeMinutes = Math.max(0, saldoMinutes);
-
   return {
     weekKey: `${isoYear}-W${String(isoWeek).padStart(2, '0')}`,
     isoYear,
@@ -311,9 +332,6 @@ export function buildWeekSummary(
     totalGrossMinutes,
     totalBreakMinutes,
     totalNetMinutes,
-    contractMinutes,
-    overtimeMinutes,
-    saldoMinutes,
     incompleteCount,
   };
 }
@@ -324,13 +342,11 @@ export function buildMonthSummary(
   month: number,
   opts: {
     tz?: string;
-    weeklyContractHours?: number;
     breakThresholdMin?: number;
     breakDurationMin?: number;
   } = {}
 ): MonthSummary {
   const tz = opts.tz ?? DEFAULT_TIMEZONE;
-  const weeklyContractHours = opts.weeklyContractHours ?? DEFAULT_WEEKLY_CONTRACT_HOURS;
   const breakThresholdMin = opts.breakThresholdMin ?? DEFAULT_BREAK_THRESHOLD_MIN;
   const breakDurationMin = opts.breakDurationMin ?? DEFAULT_BREAK_DURATION_MIN;
 
@@ -345,17 +361,11 @@ export function buildMonthSummary(
   }
 
   const rows: DayRow[] = [];
-  const sundaysInMonth: DateTime[] = [];
-
   for (let day = 1; day <= daysInMonth; day++) {
     const d = DateTime.fromObject({ year, month, day }, { zone: tz });
-    const isoDate = d.toISODate()!;
-    const dayEntries = byDate.get(isoDate) ?? [];
+    const dayEntries = byDate.get(d.toISODate()!) ?? [];
     if (d.weekday <= 5 || dayEntries.length > 0) {
       rows.push(buildDayRow(d, dayEntries, tz, breakThresholdMin, breakDurationMin));
-    }
-    if (d.weekday === 7) {
-      sundaysInMonth.push(d);
     }
   }
 
@@ -376,23 +386,6 @@ export function buildMonthSummary(
       incompleteCount += 1;
     }
   }
-
-  // ISO weeks whose Sunday falls in this calendar month (avoids double counting boundary weeks across months)
-  const completedWeeks = sundaysInMonth.map((sunday) => {
-    const ws = buildWeekSummary(entries, sunday.weekYear, sunday.weekNumber, {
-      tz,
-      weeklyContractHours,
-      breakThresholdMin,
-      breakDurationMin,
-    });
-    return {
-      weekKey: ws.weekKey,
-      totalNetMinutes: ws.totalNetMinutes,
-      contractMinutes: ws.contractMinutes,
-      overtimeMinutes: ws.overtimeMinutes,
-      saldoMinutes: ws.saldoMinutes,
-    };
-  });
 
   const monthKey = `${year}-${String(month).padStart(2, '0')}`;
   const monthLabel = `${NL_MONTHS[month] ?? month} ${year}`;
@@ -408,6 +401,5 @@ export function buildMonthSummary(
     totalBreakMinutes,
     totalNetMinutes,
     incompleteCount,
-    completedWeeks,
   };
 }

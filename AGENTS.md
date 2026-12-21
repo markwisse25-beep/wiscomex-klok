@@ -4,7 +4,7 @@ Zelfstandige repository voor de interne inkloktool (PWA) van Wiscomex.
 
 ## Regels
 - Houd dit project strikt gescheiden van privé-omgevingen en andere repo's.
-- Alle tijd- en weekberekeningen draaien deterministisch in `Europe/Amsterdam` (geen AI in de app).
-- Rekenregels v1: 40 uur/week standaard, 60 min automatische pauze bij bruto > 5,5 uur (≤ 5,5u = 0 min), niet ingeklokt = lege regel in overzicht.
-- Test wijzigingen met `npm test` en `npm run build` vóór oplevering.
-- Verstuur nooit live e-mails naar Rinus zonder expliciet akkoord (`AUTO_EMAIL_ENABLED=false` is de veilige standaard).
+- Alle tijd- en maandberekeningen draaien deterministisch in `Europe/Amsterdam` (geen AI in de app).
+- Rekenregels v1: 60 min automatische pauze per **dag** boven 5u30 (clocked-out tussentijd telt mee als pauze); niet ingeklokt = lege regel (`—`).
+- Test wijzigingen met `npm run build && npm test && npm run dry-run-pdf`.
+- `AUTO_EMAIL_ENABLED=false` is een harde noodstop voor automatische mails; test/outbox/onafgeronde maanden krijgen nooit status `SENT`.

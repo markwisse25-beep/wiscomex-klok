@@ -14,10 +14,11 @@ async function main(): Promise<void> {
     dbPath: path.join(tmpDir, 'dryrun.db'),
     tursoUrl: '',
     tursoAuthToken: '',
+    requireRemoteDb: false,
     outboxDir,
     autoEmailEnabled: false,
     dryRunRecipient: '',
-    smtp: { host: '', port: 587, secure: false, user: '', pass: '', from: 'klok@wiscomex.nl' },
+    resendApiKey: '',
   });
 
   const db = new KlokDb(config.dbPath, config.timezone);
@@ -61,16 +62,16 @@ async function main(): Promise<void> {
   const mailer = new MailerService(config);
   const scheduler = new SchedulerService(db, config, push, mailer);
 
-  const ok = await scheduler.sendMonthReport(2026, 12, true);
+  const res = await scheduler.sendMonthReport(2026, 12, { manual: true });
   db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 
-  if (!ok) {
-    throw new Error('Droge PDF-run mislukt');
+  if (!res.sent) {
+    throw new Error(`Droge PDF-run mislukt: ${res.error ?? res.mode}`);
   }
   const pdfPath = path.join(outboxDir, 'wiscomex-uren-2026-12.pdf');
   const stat = fs.statSync(pdfPath);
-  console.log(`Droge PDF-run geslaagd: ${pdfPath} (${stat.size} bytes)`);
+  console.log(`Droge PDF-run geslaagd (${res.mode}): ${pdfPath} (${stat.size} bytes)`);
 }
 
 main().catch((err) => {

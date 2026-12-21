@@ -1,21 +1,10 @@
 import PDFDocument from 'pdfkit';
-import {
-  DEFAULT_TIMEZONE,
-  MonthSummary,
-  WeekSummary,
-  formatMinutes,
-  nowInTz,
-} from './time-calc.js';
+import { DEFAULT_TIMEZONE, MonthSummary, formatMinutes, nowInTz } from './time-calc.js';
 import type { EmployeeRecord } from './db.js';
 
 export interface EmployeeMonthReport {
   employee: EmployeeRecord;
   summary: MonthSummary;
-}
-
-export interface EmployeeWeekReport {
-  employee: EmployeeRecord;
-  summary: WeekSummary;
 }
 
 function bufferFromPdf(build: (doc: PDFKit.PDFDocument) => void): Promise<Buffer> {
@@ -58,10 +47,13 @@ export function buildMonthReportPdf(
   const generatedAt = nowInTz(tz).toFormat('dd-MM-yyyy HH:mm');
 
   return bufferFromPdf((doc) => {
-    // Cover / Summary page
     doc.font('Helvetica-Bold').fontSize(18).fillColor('#0f172a').text(`Wiscomex — Urenoverzicht ${monthLabel}`);
     doc.moveDown(0.3);
-    doc.font('Helvetica').fontSize(9.5).fillColor('#475569').text(`Gegenereerd op ${generatedAt} (${tz}) • Automatische pauze: 60 min bij dienst > 5u30`);
+    doc
+      .font('Helvetica')
+      .fontSize(9.5)
+      .fillColor('#475569')
+      .text(`Gegenereerd op ${generatedAt} • Automatische pauze: 60 min per dag boven 5u30`);
     doc.moveDown(1.2);
 
     doc.font('Helvetica-Bold').fontSize(12).fillColor('#0f172a').text('Samenvatting per medewerker');
@@ -84,7 +76,7 @@ export function buildMonthReportPdf(
       { text: warn, x: 468, width: 82, align: 'left' as const },
     ];
 
-    drawTableRow(doc, y, summaryCols('Medewerker', 'Dagen', 'Bruto', 'Pauze', 'Netto', 'Let op'), {
+    drawTableRow(doc, y, summaryCols('Medewerker', 'Dagen', 'Bruto', 'Pauze', 'Netto', 'Status'), {
       bold: true,
       color: '#334155',
     });
@@ -110,7 +102,6 @@ export function buildMonthReportPdf(
       y += 18;
     }
 
-    // Detail page per employee
     for (const r of reports) {
       doc.addPage();
       doc.font('Helvetica-Bold').fontSize(15).fillColor('#0f172a').text(`${r.employee.name} — ${monthLabel}`);
@@ -129,7 +120,7 @@ export function buildMonthReportPdf(
           .font('Helvetica-Bold')
           .fontSize(9.5)
           .fillColor('#b91c1c')
-          .text(`Let op: ${r.summary.incompleteCount} dag(en) zonder uitkloktijd (niet meegeteld in totaal).`);
+          .text(`Let op: ${r.summary.incompleteCount} dag(en) met ontbrekende uitkloktijd (open dienst niet meegeteld).`);
       }
 
       doc.moveDown(0.8);
@@ -184,9 +175,9 @@ export function buildMonthReportPdf(
               row.dayLabel,
               row.clockInLabel ?? '—',
               'ONVOLLEDIG',
-              '—',
-              '—',
-              '—',
+              row.grossMinutes > 0 ? formatMinutes(row.grossMinutes) : '—',
+              row.breakMinutes > 0 ? formatMinutes(row.breakMinutes) : '—',
+              row.netMinutes > 0 ? formatMinutes(row.netMinutes) : '—',
               'Uitkloktijd ontbreekt'
             ),
             { color: '#b91c1c', bold: true }
@@ -209,68 +200,6 @@ export function buildMonthReportPdf(
         }
         dy += 15;
       }
-
-      // Weekly overtime overview for completed ISO weeks in this month
-      if (r.summary.completedWeeks.length > 0) {
-        dy += 12;
-        if (dy > 700) {
-          doc.addPage();
-          dy = 50;
-        }
-        doc.font('Helvetica-Bold').fontSize(10).fillColor('#0f172a').text('Afgesloten weken (overuren-indicatie)', 45, dy);
-        dy += 16;
-        for (const wk of r.summary.completedWeeks) {
-          const saldo = `${wk.saldoMinutes >= 0 ? '+' : ''}${formatMinutes(wk.saldoMinutes)}`;
-          doc
-            .font('Helvetica')
-            .fontSize(9)
-            .fillColor('#334155')
-            .text(
-              `${wk.weekKey}: ${formatMinutes(wk.totalNetMinutes)} netto  (norm ${formatMinutes(wk.contractMinutes)}, saldo ${saldo})`,
-              45,
-              dy
-            );
-          dy += 14;
-        }
-      }
-    }
-  });
-}
-
-export function buildWeekReportPdf(
-  reports: EmployeeWeekReport[],
-  weekKey: string,
-  tz = DEFAULT_TIMEZONE
-): Promise<Buffer> {
-  const generatedAt = nowInTz(tz).toFormat('dd-MM-yyyy HH:mm');
-
-  return bufferFromPdf((doc) => {
-    doc.font('Helvetica-Bold').fontSize(18).fillColor('#0f172a').text(`Wiscomex — Weekoverzicht ${weekKey}`);
-    doc.moveDown(0.3);
-    doc.font('Helvetica').fontSize(9.5).fillColor('#475569').text(`Gegenereerd op ${generatedAt} (${tz})`);
-    doc.moveDown(1);
-
-    for (const r of reports) {
-      doc.font('Helvetica-Bold').fontSize(12).fillColor('#0f172a').text(
-        `${r.employee.name} — Netto: ${formatMinutes(r.summary.totalNetMinutes)} (norm ${formatMinutes(r.summary.contractMinutes)}, saldo ${r.summary.saldoMinutes >= 0 ? '+' : ''}${formatMinutes(r.summary.saldoMinutes)})`
-      );
-      doc.moveDown(0.4);
-      let y = doc.y;
-      for (const row of r.summary.rows) {
-        const line =
-          row.status === 'EMPTY'
-            ? `${row.dateLabel} (${row.dayLabel}): —`
-            : row.status === 'INCOMPLETE'
-              ? `${row.dateLabel} (${row.dayLabel}): ${row.clockInLabel} – ONVOLLEDIG`
-              : `${row.dateLabel} (${row.dayLabel}): ${row.clockInLabel} – ${row.clockOutLabel ?? 'open'}  |  bruto ${formatMinutes(row.grossMinutes)}  |  pauze ${formatMinutes(row.breakMinutes)}  |  netto ${formatMinutes(row.netMinutes)}`;
-        doc
-          .font('Helvetica')
-          .fontSize(9.5)
-          .fillColor(row.status === 'EMPTY' ? '#94a3b8' : row.status === 'INCOMPLETE' ? '#b91c1c' : '#111827')
-          .text(line, 45, y);
-        y += 14;
-      }
-      doc.y = y + 10;
     }
   });
 }
@@ -280,14 +209,14 @@ export function buildShortEmailBody(
   items: Array<{ name: string; workedDays: number; netMinutes: number; incompleteCount: number }>
 ): string {
   const lines = [
-    `Hoi Rinus,`,
-    ``,
-    `Hierbij het urenoverzicht van Wiscomex over ${periodLabel} (details staan in de bijgevoegde PDF):`,
-    ``,
+    'Hoi Rinus,',
+    '',
+    `Hierbij het urenoverzicht van Wiscomex over ${periodLabel} (details in de bijgevoegde PDF):`,
+    '',
   ];
 
   for (const item of items) {
-    const warn = item.incompleteCount > 0 ? ` (let op: ${item.incompleteCount}x niet uitgeklokt)` : '';
+    const warn = item.incompleteCount > 0 ? ` (let op: ${item.incompleteCount}x onvolledig)` : '';
     lines.push(`- ${item.name}: ${formatMinutes(item.netMinutes)} uur netto (${item.workedDays} dagen)${warn}`);
   }
 

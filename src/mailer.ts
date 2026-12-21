@@ -1,7 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import nodemailer from 'nodemailer';
 import type { AppConfig } from './config.js';
 
 export interface MailPayload {
@@ -10,11 +9,13 @@ export interface MailPayload {
   text: string;
   attachmentFilename?: string;
   attachmentBuffer?: Buffer;
+  idempotencyKey?: string;
 }
 
 export interface MailResult {
-  mode: 'smtp' | 'outbox';
+  mode: 'resend' | 'outbox';
   recipient: string;
+  isDryRun: boolean;
   pdfSha256: string | null;
   outboxPath?: string;
 }
@@ -26,15 +27,19 @@ export class MailerService {
     this.config = config;
   }
 
+  public isLiveMailConfigured(): boolean {
+    return Boolean(this.config.resendApiKey && this.config.mailFrom);
+  }
+
   public async send(payload: MailPayload): Promise<MailResult> {
     const pdfSha256 = payload.attachmentBuffer
       ? crypto.createHash('sha256').update(payload.attachmentBuffer).digest('hex')
       : null;
 
+    const isDryRun = Boolean(this.config.dryRunRecipient);
     const effectiveRecipient = this.config.dryRunRecipient || payload.to;
-    const hasSmtp = Boolean(this.config.smtp.host && this.config.smtp.from);
 
-    if (!hasSmtp || !effectiveRecipient) {
+    if (!this.isLiveMailConfigured() || !effectiveRecipient) {
       fs.mkdirSync(this.config.outboxDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       const baseName = `${stamp}-${payload.subject.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}`;
@@ -51,34 +56,51 @@ export class MailerService {
       return {
         mode: 'outbox',
         recipient: effectiveRecipient || 'outbox-lokaal',
+        isDryRun: true,
         pdfSha256,
         outboxPath: txtPath,
       };
     }
 
-    const transporter = nodemailer.createTransport({
-      host: this.config.smtp.host,
-      port: this.config.smtp.port,
-      secure: this.config.smtp.secure,
-      auth: this.config.smtp.user
-        ? { user: this.config.smtp.user, pass: this.config.smtp.pass }
-        : undefined,
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.config.resendApiKey}`,
+      'Content-Type': 'application/json',
+    };
+    if (payload.idempotencyKey) {
+      headers['Idempotency-Key'] = payload.idempotencyKey;
+    }
+
+    const body: Record<string, unknown> = {
+      from: this.config.mailFrom,
+      to: [effectiveRecipient],
+      subject: isDryRun ? `[TEST] ${payload.subject}` : payload.subject,
+      text: payload.text,
+    };
+
+    if (payload.attachmentBuffer && payload.attachmentFilename) {
+      body.attachments = [
+        {
+          filename: payload.attachmentFilename,
+          content: payload.attachmentBuffer.toString('base64'),
+        },
+      ];
+    }
+
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
     });
 
-    await transporter.sendMail({
-      from: this.config.smtp.from,
-      to: effectiveRecipient,
-      subject: this.config.dryRunRecipient ? `[TEST] ${payload.subject}` : payload.subject,
-      text: payload.text,
-      attachments:
-        payload.attachmentBuffer && payload.attachmentFilename
-          ? [{ filename: payload.attachmentFilename, content: payload.attachmentBuffer, contentType: 'application/pdf' }]
-          : [],
-    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => `HTTP ${res.status}`);
+      throw new Error(`Resend fout (${res.status}): ${errText.slice(0, 200)}`);
+    }
 
     return {
-      mode: 'smtp',
+      mode: 'resend',
       recipient: effectiveRecipient,
+      isDryRun,
       pdfSha256,
     };
   }
