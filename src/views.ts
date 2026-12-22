@@ -107,6 +107,34 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
     .hint { font-size: 12.5px; color: var(--muted); margin-top: 8px; line-height: 1.45; }
     .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99; }
     .toast.show { opacity: 1; }
+    .celebrate {
+      position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center;
+      padding: 20px; background: rgba(15, 41, 30, 0.55); backdrop-filter: blur(4px);
+      opacity: 0; pointer-events: none; transition: opacity 0.25s ease;
+    }
+    .celebrate.show { opacity: 1; pointer-events: auto; }
+    .celebrate-card {
+      position: relative; overflow: hidden; background: #fff; border-radius: 22px; padding: 28px 24px;
+      max-width: 360px; width: 100%; text-align: center; box-shadow: 0 20px 50px rgba(15,23,42,0.28);
+      transform: scale(0.84) translateY(16px); transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .celebrate.show .celebrate-card { transform: scale(1) translateY(0); }
+    .celebrate-emoji { font-size: 46px; line-height: 1; margin-bottom: 12px; display: inline-block; animation: popBounce 0.6s ease; }
+    .celebrate-text { font-size: 20px; font-weight: 800; color: #0f291e; line-height: 1.3; margin: 0 0 8px; }
+    .celebrate-sub { font-size: 13px; color: #64748b; margin: 0; }
+    .confetti-dot {
+      position: absolute; top: -10px; width: 9px; height: 9px; border-radius: 2px;
+      animation: confettiFall 1.8s ease-out forwards;
+    }
+    @keyframes popBounce {
+      0% { transform: scale(0.4) rotate(-12deg); }
+      60% { transform: scale(1.18) rotate(8deg); }
+      100% { transform: scale(1) rotate(0deg); }
+    }
+    @keyframes confettiFall {
+      0% { transform: translateY(0) rotate(0deg); opacity: 1; }
+      100% { transform: translateY(260px) rotate(520deg); opacity: 0; }
+    }
     details summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
   </style>
 </head>
@@ -182,6 +210,13 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
   </div>
 
   <div id="toast" class="toast"></div>
+  <div id="celebrate" class="celebrate" role="status" aria-live="polite">
+    <div id="celebrateCard" class="celebrate-card">
+      <div id="celebrateEmoji" class="celebrate-emoji"></div>
+      <p id="celebrateText" class="celebrate-text"></p>
+      <p class="celebrate-sub">Tik om te sluiten</p>
+    </div>
+  </div>
 
   <script>
     const TOKEN = ${JSON.stringify(opts.token)};
@@ -482,6 +517,40 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
       }
     }
 
+    let celebrateTimer = null;
+    function showCelebration(emoji, message) {
+      const overlay = document.getElementById('celebrate');
+      const card = document.getElementById('celebrateCard');
+      document.getElementById('celebrateEmoji').textContent = emoji;
+      document.getElementById('celebrateText').textContent = message;
+      card.querySelectorAll('.confetti-dot').forEach((n) => n.remove());
+      const colors = ['#16a34a', '#4ade80', '#f59e0b', '#38bdf8', '#0f291e'];
+      for (let i = 0; i < 24; i++) {
+        const dot = document.createElement('span');
+        dot.className = 'confetti-dot';
+        dot.style.left = (4 + Math.random() * 92) + '%';
+        dot.style.background = colors[i % colors.length];
+        dot.style.animationDelay = (Math.random() * 0.35) + 's';
+        card.appendChild(dot);
+      }
+      overlay.classList.add('show');
+      if (celebrateTimer) clearTimeout(celebrateTimer);
+      celebrateTimer = setTimeout(() => overlay.classList.remove('show'), 3600);
+    }
+    document.getElementById('celebrate').addEventListener('click', () => {
+      document.getElementById('celebrate').classList.remove('show');
+    });
+
+    function maybeCelebrateAndries(pathSuffix) {
+      const name = (appState && appState.employee && appState.employee.name || '').trim().toLowerCase();
+      if (name !== 'andries') return;
+      if (pathSuffix === '/clock-in') {
+        showCelebration('💪', 'We gaan er weer tegen aan vandaag, veel succes!');
+      } else if (pathSuffix === '/clock-out') {
+        showCelebration('🎉', 'Goed gewerkt, morgen gaan we er weer tegenaan!');
+      }
+    }
+
     async function runAction(pathSuffix, okMsg) {
       const btn = document.getElementById('mainBtn');
       btn.disabled = true;
@@ -492,6 +561,7 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
           showToast(okMsg);
           lastRefreshAt = Date.now();
           renderState(data.state);
+          maybeCelebrateAndries(pathSuffix);
         } else {
           showToast(data.error || 'Actie mislukt');
           btn.disabled = false;
