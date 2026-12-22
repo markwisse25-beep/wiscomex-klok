@@ -33,6 +33,8 @@ export interface DayRow {
   status: 'EMPTY' | EntryStatus;
   clockInLabel: string | null; // HH:mm
   clockOutLabel: string | null; // HH:mm
+  shiftSummary: string | null; // e.g. "08:00–17:00 + 19:00–21:00" when 2+ shifts
+  shiftCount: number;
   grossMinutes: number;
   breakMinutes: number;
   netMinutes: number;
@@ -142,12 +144,14 @@ export function calcShiftMinutes(
 }
 
 /**
- * Day-level break calculation:
- * - Sums gross minutes across all completed shifts on the same workday.
- * - Counts clocked-out gaps between shifts on that day as break already taken.
- * - If total gross > threshold (5u30), deducts remaining automatic break up to 60 min (never negative).
- *   Example: 08:00–12:00 + 12:01–17:00 = 539 gross, 1m gap -> 59m deducted -> 480m (8:00 net).
- *   Example: 08:00–12:00 + 13:00–17:00 = 480 gross, 60m gap -> 0m extra deducted -> 480m (8:00 net).
+ * Day-level & multi-shift break calculation:
+ * - Any single continuous shift > threshold (5u30) keeps its automatic 60 min break
+ *   (so 08:00–17:00 + 19:00–21:00 = 8:00 + 2:00 = 10:00 net, NOT 11:00!).
+ * - If no single shift exceeded 5u30, but combined day gross > 5u30, clocked-out gaps
+ *   between shifts count as break already taken:
+ *   - 08:00–12:00 + 12:01–17:00 (accidental click): 539 gross, 1m gap -> 59m break -> 8:00 net.
+ *   - 08:00–12:00 + 13:00–17:00 (real lunch): 480 gross, 60m gap -> 0m extra break -> 8:00 net.
+ *   - 08:00–12:00 + 18:00–20:00 (morning + evening): 360 gross, 360m gap -> 0m break -> 6:00 net.
  */
 export function calcDayMinutes(
   completedShifts: Array<Pick<TimeEntryRecord, 'clock_in_at' | 'clock_out_at' | 'break_minutes' | 'break_overridden'>>,
@@ -171,13 +175,17 @@ export function calcDayMinutes(
   let gapMinutes = 0;
   let explicitOverrideSum = 0;
   let hasExplicitOverride = false;
+  let longShiftBreakSum = 0;
 
   for (let i = 0; i < valid.length; i++) {
     const cur = valid[i];
-    totalGross += calcGrossMinutes(cur.clock_in_at, cur.clock_out_at!);
+    const shiftGross = calcGrossMinutes(cur.clock_in_at, cur.clock_out_at!);
+    totalGross += shiftGross;
     if (cur.break_overridden && cur.break_minutes !== null) {
       hasExplicitOverride = true;
       explicitOverrideSum += Math.max(0, Math.round(cur.break_minutes));
+    } else if (shiftGross > threshold) {
+      longShiftBreakSum += Math.min(shiftGross, defaultBreak);
     }
     if (i > 0) {
       const prevEnd = DateTime.fromISO(valid[i - 1].clock_out_at!, { setZone: true });
@@ -190,6 +198,8 @@ export function calcDayMinutes(
   let breakMinutes: number;
   if (hasExplicitOverride) {
     breakMinutes = Math.min(totalGross, explicitOverrideSum);
+  } else if (longShiftBreakSum > 0) {
+    breakMinutes = Math.min(totalGross, longShiftBreakSum);
   } else if (totalGross > threshold) {
     const remainingAutoBreak = Math.max(0, defaultBreak - gapMinutes);
     breakMinutes = Math.min(totalGross, remainingAutoBreak);
@@ -234,6 +244,8 @@ export function buildDayRow(
       status: 'EMPTY',
       clockInLabel: null,
       clockOutLabel: null,
+      shiftSummary: null,
+      shiftCount: 0,
       grossMinutes: 0,
       breakMinutes: 0,
       netMinutes: 0,
@@ -254,6 +266,12 @@ export function buildDayRow(
 
   const status: DayRow['status'] = hasIncomplete ? 'INCOMPLETE' : hasOpen ? 'OPEN' : 'COMPLETED';
   const notes = sorted.map((e) => e.note).filter(Boolean).join('; ') || null;
+  const shiftSummary =
+    sorted.length > 1
+      ? sorted
+          .map((e) => `${formatTimeHHMM(e.clock_in_at, tz) ?? '?'}-${e.clock_out_at ? formatTimeHHMM(e.clock_out_at, tz) : 'open'}`)
+          .join(', ')
+      : null;
 
   return {
     workDate,
@@ -262,6 +280,8 @@ export function buildDayRow(
     status,
     clockInLabel: formatTimeHHMM(first.clock_in_at, tz),
     clockOutLabel: last.clock_out_at ? formatTimeHHMM(last.clock_out_at, tz) : null,
+    shiftSummary,
+    shiftCount: sorted.length,
     grossMinutes: calc.grossMinutes,
     breakMinutes: calc.breakMinutes,
     netMinutes: calc.netMinutes,

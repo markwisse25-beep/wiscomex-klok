@@ -78,7 +78,8 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
     .btn-in:hover { background: var(--green-dark); }
     .btn-out { background: var(--red); }
     .btn-out:hover { background: var(--red-dark); }
-    .btn-undo { background: #0f172a; }
+    .btn-undo { background: #ffffff; color: #0f172a; border: 1.5px solid #cbd5e1; width: 100%; border-radius: 12px; padding: 13px 16px; font-size: 14.5px; font-weight: 700; cursor: pointer; margin-top: 8px; }
+    .btn-undo:hover { background: #f8fafc; }
     .btn-secondary { background: #f8fafc; color: var(--ink); border: 1px solid var(--border); border-radius: 10px; padding: 9px 13px; font-size: 13.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
     .btn-secondary:hover { background: #f1f5f9; }
     .btn-danger { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; border-radius: 10px; padding: 9px 13px; font-size: 13.5px; font-weight: 600; cursor: pointer; }
@@ -227,17 +228,25 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
     function renderLiveTimer() {
       if (!appState || appState.status !== 'CLOCKED_IN' || !clockInMs) return;
       const curShiftMin = Math.max(0, Math.floor((Date.now() - clockInMs) / 60000));
-      const totalGross = (appState.today.priorCompletedGrossMinutes || 0) + curShiftMin;
+      const priorGross = appState.today.priorCompletedGrossMinutes || 0;
+      const priorBreak = appState.today.priorCompletedBreakMinutes || 0;
+      const totalGross = priorGross + curShiftMin;
       const priorGaps = appState.today.priorGapsMinutes || 0;
       const threshold = appState.employee.breakThresholdMin;
       const brkDur = appState.employee.breakDurationMin;
-      const brk = totalGross > threshold ? Math.min(totalGross, Math.max(0, brkDur - priorGaps)) : 0;
+      let brk = 0;
+      if (priorBreak > 0 || curShiftMin > threshold) {
+        brk = priorBreak + (curShiftMin > threshold ? Math.min(curShiftMin, brkDur) : 0);
+      } else if (totalGross > threshold) {
+        brk = Math.min(totalGross, Math.max(0, brkDur - priorGaps));
+      }
       const net = Math.max(0, totalGross - brk);
 
+      const shiftTag = (appState.today.shiftCount || 1) > 1 ? ' (shift ' + appState.today.shiftCount + ')' : '';
       document.getElementById('timerDisplay').textContent = fmtMin(net);
       document.getElementById('subInfo').textContent = brk > 0
-        ? 'Ingeklokt sinds ' + appState.today.clockInLabel + ' • bruto ' + fmtMin(totalGross) + ' − ' + brk + ' min pauze'
-        : 'Ingeklokt sinds ' + appState.today.clockInLabel + ' • (boven 5u30 gaat ' + brkDur + ' min pauze er automatisch af)';
+        ? 'Ingeklokt sinds ' + appState.today.clockInLabel + shiftTag + ' • bruto ' + fmtMin(totalGross) + ' − ' + brk + ' min pauze'
+        : 'Ingeklokt sinds ' + appState.today.clockInLabel + shiftTag + ' • (boven 5u30 gaat ' + brkDur + ' min pauze er automatisch af)';
     }
 
     function openDayEditor(row) {
@@ -398,21 +407,23 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         renderLiveTimer();
       } else if (data.status === 'CLOCKED_OUT') {
         clockInMs = null;
+        const nShifts = data.today.shiftCount || 1;
         badge.className = 'badge done';
-        badge.innerHTML = '<span class="dot"></span>Uitgeklokt';
+        badge.innerHTML = '<span class="dot"></span>Uitgeklokt' + (nShifts > 1 ? ' (' + nShifts + ' shifts)' : '');
         timer.textContent = fmtMin(data.today.netMinutes);
         sub.textContent = data.today.clockInLabel + ' – ' + data.today.clockOutLabel +
           ' • bruto ' + fmtMin(data.today.grossMinutes) + ' − ' + data.today.breakMinutes + ' min pauze';
-        btn.className = 'btn-main btn-undo';
-        btn.textContent = 'ONGEDAAN MAKEN (WEER DOORTELLEN)';
-        btn.onclick = () => runAction('/reopen', 'Dienst heropend');
 
-        const secondBtn = document.createElement('button');
-        secondBtn.type = 'button';
-        secondBtn.className = 'link-btn';
-        secondBtn.textContent = 'Tweede dienst vandaag starten';
-        secondBtn.addEventListener('click', () => runAction('/clock-in', 'Tweede dienst gestart'));
-        extra.appendChild(secondBtn);
+        btn.className = 'btn-main btn-in';
+        btn.textContent = (nShifts + 1) + 'E SHIFT STARTEN';
+        btn.onclick = () => runAction('/clock-in', (nShifts + 1) + 'e shift gestart!');
+
+        const undoBtn = document.createElement('button');
+        undoBtn.type = 'button';
+        undoBtn.className = 'btn-undo';
+        undoBtn.textContent = 'Uitklokken ongedaan maken (weer doortellen)';
+        undoBtn.addEventListener('click', () => runAction('/reopen', 'Uitklokken ongedaan gemaakt'));
+        extra.appendChild(undoBtn);
       } else {
         clockInMs = null;
         badge.className = 'badge idle';

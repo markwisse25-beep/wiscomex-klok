@@ -139,7 +139,9 @@ async function buildEmployeeState(
       breakMinutes: completedTodayCalc.breakMinutes,
       netMinutes: completedTodayCalc.netMinutes,
       priorCompletedGrossMinutes: completedTodayCalc.grossMinutes,
+      priorCompletedBreakMinutes: completedTodayCalc.breakMinutes,
       priorGapsMinutes: completedGapsToday,
+      shiftCount: sortedCompleted.length + (openEntry ? 1 : 0),
     },
     incompleteEntries: bundle.incompleteEntries.map((e) => ({
       id: e.id,

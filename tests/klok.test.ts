@@ -159,6 +159,22 @@ describe('1. Dagpauze, misklikken & ongedaan maken', () => {
     assert.deepEqual(calc, { grossMinutes: 480, breakMinutes: 0, netMinutes: 480 });
   });
 
+  it('hele werkdag + 2e avondshift (08:00–17:00 + 19:00–21:00) → behoudt 60 min lunchpauze (10:00 netto)', () => {
+    const calc = calcDayMinutes([
+      { clock_in_at: '2026-12-14T08:00:00+01:00', clock_out_at: '2026-12-14T17:00:00+01:00', break_minutes: 60, break_overridden: 0 },
+      { clock_in_at: '2026-12-14T19:00:00+01:00', clock_out_at: '2026-12-14T21:00:00+01:00', break_minutes: 0, break_overridden: 0 },
+    ]);
+    assert.deepEqual(calc, { grossMinutes: 660, breakMinutes: 60, netMinutes: 600 });
+  });
+
+  it('korte ochtendshift + 2e avondshift (08:00–12:00 + 18:00–20:00) → 6:00 netto, geen extra pauze', () => {
+    const calc = calcDayMinutes([
+      { clock_in_at: '2026-12-14T08:00:00+01:00', clock_out_at: '2026-12-14T12:00:00+01:00', break_minutes: 0, break_overridden: 0 },
+      { clock_in_at: '2026-12-14T18:00:00+01:00', clock_out_at: '2026-12-14T20:00:00+01:00', break_minutes: 0, break_overridden: 0 },
+    ]);
+    assert.deepEqual(calc, { grossMinutes: 360, breakMinutes: 0, netMinutes: 360 });
+  });
+
   it('reopenTodayShift heropent dezelfde dienst na per ongeluk uitklokken', async () => {
     const started = (await ctx.db.clockIn(ctx.mark.id, '2026-12-14T08:00:00+01:00')).entry;
     await ctx.db.clockOut(ctx.mark.id, '2026-12-14T12:00:00+01:00');
