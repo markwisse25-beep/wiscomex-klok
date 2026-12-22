@@ -26,6 +26,14 @@ export interface CalculatedMinutes {
   netMinutes: number;
 }
 
+export interface DayShiftItem {
+  id: number;
+  clockInLabel: string | null;
+  clockOutLabel: string | null;
+  status: EntryStatus;
+  grossMinutes: number;
+}
+
 export interface DayRow {
   workDate: string; // YYYY-MM-DD
   dayLabel: string; // ma, di, wo, ...
@@ -33,8 +41,9 @@ export interface DayRow {
   status: 'EMPTY' | EntryStatus;
   clockInLabel: string | null; // HH:mm
   clockOutLabel: string | null; // HH:mm
-  shiftSummary: string | null; // e.g. "08:00–17:00 + 19:00–21:00" when 2+ shifts
+  shiftSummary: string | null; // e.g. "08:00-17:00, 19:00-21:00" when 2+ shifts
   shiftCount: number;
+  shifts: DayShiftItem[];
   grossMinutes: number;
   breakMinutes: number;
   netMinutes: number;
@@ -246,6 +255,7 @@ export function buildDayRow(
       clockOutLabel: null,
       shiftSummary: null,
       shiftCount: 0,
+      shifts: [],
       grossMinutes: 0,
       breakMinutes: 0,
       netMinutes: 0,
@@ -266,11 +276,16 @@ export function buildDayRow(
 
   const status: DayRow['status'] = hasIncomplete ? 'INCOMPLETE' : hasOpen ? 'OPEN' : 'COMPLETED';
   const notes = sorted.map((e) => e.note).filter(Boolean).join('; ') || null;
+  const shifts: DayShiftItem[] = sorted.map((e) => ({
+    id: e.id,
+    clockInLabel: formatTimeHHMM(e.clock_in_at, tz),
+    clockOutLabel: e.clock_out_at ? formatTimeHHMM(e.clock_out_at, tz) : null,
+    status: e.status,
+    grossMinutes: e.clock_out_at ? calcGrossMinutes(e.clock_in_at, e.clock_out_at) : 0,
+  }));
   const shiftSummary =
-    sorted.length > 1
-      ? sorted
-          .map((e) => `${formatTimeHHMM(e.clock_in_at, tz) ?? '?'}-${e.clock_out_at ? formatTimeHHMM(e.clock_out_at, tz) : 'open'}`)
-          .join(', ')
+    shifts.length > 1
+      ? shifts.map((s) => `${s.clockInLabel ?? '?'}-${s.clockOutLabel ?? (s.status === 'OPEN' ? 'open' : '?')}`).join(', ')
       : null;
 
   return {
@@ -282,6 +297,7 @@ export function buildDayRow(
     clockOutLabel: last.clock_out_at ? formatTimeHHMM(last.clock_out_at, tz) : null,
     shiftSummary,
     shiftCount: sorted.length,
+    shifts,
     grossMinutes: calc.grossMinutes,
     breakMinutes: calc.breakMinutes,
     netMinutes: calc.netMinutes,

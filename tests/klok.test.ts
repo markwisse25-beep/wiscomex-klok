@@ -354,6 +354,57 @@ describe('4. Express API: Mark/Andries scheiding, dag-bewerking, mailto & cron-s
     });
     assert.equal(badPush.status, 400);
   });
+
+  it('meerdere shifts op 1 dag: los zichtbaar in DayRow.shifts, los bewerkbaar & wisbaar via /shift', async () => {
+    const s1Res: any = await (await post(`/api/u/${ctx.andries.token}/shift`, {
+      workDate: '2026-12-15',
+      clockInHHMM: '08:00',
+      clockOutHHMM: '17:00',
+      month: '2026-12',
+    })).json();
+    assert.equal(s1Res.ok, true);
+    const id1 = s1Res.entry.id;
+
+    const s2Res: any = await (await post(`/api/u/${ctx.andries.token}/shift`, {
+      workDate: '2026-12-15',
+      clockInHHMM: '19:00',
+      clockOutHHMM: '21:00',
+      month: '2026-12',
+    })).json();
+    assert.equal(s2Res.ok, true);
+    const id2 = s2Res.entry.id;
+
+    const row = s2Res.state.month.rows.find((r: any) => r.workDate === '2026-12-15');
+    assert.equal(row.shifts.length, 2);
+    assert.equal(row.shifts[0].clockInLabel, '08:00');
+    assert.equal(row.shifts[0].clockOutLabel, '17:00');
+    assert.equal(row.shifts[1].clockInLabel, '19:00');
+    assert.equal(row.shifts[1].clockOutLabel, '21:00');
+    assert.equal(row.netMinutes, 600); // 10:00 netto (8:00 + 2:00)
+
+    // Edit only shift 2 without wiping shift 1
+    const editRes: any = await (await post(`/api/u/${ctx.andries.token}/shift`, {
+      entryId: id2,
+      workDate: '2026-12-15',
+      clockInHHMM: '19:00',
+      clockOutHHMM: '21:30',
+      month: '2026-12',
+    })).json();
+    const rowAfterEdit = editRes.state.month.rows.find((r: any) => r.workDate === '2026-12-15');
+    assert.equal(rowAfterEdit.shifts.length, 2);
+    assert.equal(rowAfterEdit.shifts[0].id, id1);
+    assert.equal(rowAfterEdit.shifts[1].clockOutLabel, '21:30');
+    assert.equal(rowAfterEdit.netMinutes, 630);
+
+    // Delete only shift 2 -> shift 1 remains intact
+    const delRes: any = await (await fetch(`${base}/api/u/${ctx.andries.token}/shift/${id2}?month=2026-12`, {
+      method: 'DELETE',
+    })).json();
+    const rowAfterDel = delRes.state.month.rows.find((r: any) => r.workDate === '2026-12-15');
+    assert.equal(rowAfterDel.shifts.length, 1);
+    assert.equal(rowAfterDel.shifts[0].id, id1);
+    assert.equal(rowAfterDel.netMinutes, 480);
+  });
 });
 
 // ---------------------------------------------------------------------------

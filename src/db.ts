@@ -630,6 +630,71 @@ export class KlokDb {
     return res.rowsAffected;
   }
 
+  /** Add or update a single shift on a workday (preserves other shifts on the same day!) */
+  public async saveShiftManual(input: {
+    userId: number;
+    entryId?: number | null;
+    workDate: string;
+    clockInHHMM: string;
+    clockOutHHMM: string;
+    note?: string;
+  }): Promise<TimeEntryRecord> {
+    const emp = await this.getEmployeeById(input.userId);
+    if (!emp) throw new Error('Medewerker niet gevonden');
+
+    const dayDt = DateTime.fromISO(input.workDate, { zone: this.timezone });
+    if (!dayDt.isValid || !/^\d{4}-\d{2}-\d{2}$/.test(input.workDate)) {
+      throw new Error('Ongeldige datum');
+    }
+
+    const inTime = parseHHMM(input.clockInHHMM);
+    const outTime = parseHHMM(input.clockOutHHMM);
+    const startDt = dayDt.set({ hour: inTime.hour, minute: inTime.minute, second: 0, millisecond: 0 });
+    const endDt = dayDt.set({ hour: outTime.hour, minute: outTime.minute, second: 0, millisecond: 0 });
+    if (endDt <= startDt) throw new Error('Uitkloktijd moet na de inkloktijd liggen');
+
+    const startIso = startDt.toISO()!;
+    const endIso = endDt.toISO()!;
+    const calc = calcShiftMinutes(startIso, endIso, {
+      breakThresholdMin: emp.break_threshold_min,
+      breakDurationMin: emp.break_duration_min,
+    });
+    const cleanNote = (input.note ?? 'Aangepast').trim() || null;
+
+    if (input.entryId) {
+      const existing = await this.queryOne<TimeEntryRecord>(
+        'SELECT * FROM time_entries WHERE id = ? AND user_id = ?',
+        [input.entryId, input.userId]
+      );
+      if (!existing) throw new Error('Shift niet gevonden');
+      await this.client.execute({
+        sql: `UPDATE time_entries
+              SET clock_in_at = ?, clock_out_at = ?, break_minutes = ?, break_overridden = 0, status = 'COMPLETED', note = ?
+              WHERE id = ? AND user_id = ?`,
+        args: [startIso, endIso, calc.breakMinutes, cleanNote, input.entryId, input.userId],
+      });
+      return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [input.entryId]))!;
+    }
+
+    const res = await this.client.execute({
+      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
+            VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?)`,
+      args: [input.userId, input.workDate, startIso, endIso, calc.breakMinutes, cleanNote],
+    });
+    return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+      Number(res.lastInsertRowid),
+    ]))!;
+  }
+
+  /** Delete one specific shift by id (leaves other shifts on the same day intact) */
+  public async deleteShift(userId: number, entryId: number): Promise<number> {
+    const res = await this.client.execute({
+      sql: 'DELETE FROM time_entries WHERE id = ? AND user_id = ?',
+      args: [entryId, userId],
+    });
+    return res.rowsAffected;
+  }
+
   /** Clear all test hours/logs while keeping employees, links & push subscriptions intact */
   public async clearTestData(): Promise<void> {
     await this.client.batch(

@@ -95,7 +95,9 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
     .month-nav button { border: 1px solid var(--border); background: #fff; border-radius: 8px; width: 28px; height: 28px; cursor: pointer; font-weight: 700; }
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 6px 4px; border-bottom: 1px solid var(--border); }
-    td { padding: 9px 4px; border-bottom: 1px solid #f1f5f9; font-variant-numeric: tabular-nums; }
+    td { padding: 9px 4px; border-bottom: 1px solid #f1f5f9; font-variant-numeric: tabular-nums; vertical-align: top; }
+    .shift-lines { display: flex; flex-direction: column; gap: 3px; }
+    .shift-badge { display: block; font-size: 11px; font-weight: 600; color: var(--muted); margin-top: 2px; }
     tbody tr { cursor: pointer; }
     tbody tr:hover { background: #f8fafc; }
     tr.empty td { color: #94a3b8; }
@@ -104,6 +106,12 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
     .footer-total { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 14px; font-weight: 700; }
     .edit-panel { margin-top: 12px; padding: 14px; background: #f8fafc; border: 1px solid var(--border); border-radius: 12px; display: none; }
     .edit-panel.open { display: block; }
+    .edit-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+    .shift-edit-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding: 8px 0; border-top: 1px solid var(--border); }
+    .shift-edit-row:first-child { border-top: 0; padding-top: 4px; }
+    .shift-edit-row input { padding: 7px 9px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 14px; }
+    .shift-tag { font-size: 12px; font-weight: 700; color: var(--muted); min-width: 48px; }
+    .edit-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
     .hint { font-size: 12.5px; color: var(--muted); margin-top: 8px; line-height: 1.45; }
     .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: #0f172a; color: #fff; padding: 10px 16px; border-radius: 999px; font-size: 14px; font-weight: 600; opacity: 0; pointer-events: none; transition: opacity 0.2s; z-index: 99; }
     .toast.show { opacity: 1; }
@@ -188,14 +196,12 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
       </table>
 
       <div id="editPanel" class="edit-panel">
-        <div style="font-size:13.5px; font-weight:700;" id="editTitle">Dag aanpassen</div>
-        <div class="inline-form">
-          <label style="font-size:12.5px;">In <input type="time" id="editIn" value="08:00" /></label>
-          <label style="font-size:12.5px;">Uit <input type="time" id="editOut" value="17:00" /></label>
-          <button id="editSaveBtn" class="btn-secondary" type="button">Opslaan</button>
-          <button id="editDeleteBtn" class="btn-danger" type="button">Wissen</button>
+        <div class="edit-header">
+          <div style="font-size:13.5px; font-weight:700;" id="editTitle">Dag aanpassen</div>
           <button id="editCancelBtn" class="link-btn" type="button">Sluiten</button>
         </div>
+        <div id="editShiftsList"></div>
+        <div id="editFooter" class="edit-actions"></div>
       </div>
 
       <div class="footer-total">
@@ -284,12 +290,108 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         : 'Ingeklokt sinds ' + appState.today.clockInLabel + shiftTag + ' • (boven 5u30 gaat ' + brkDur + ' min pauze er automatisch af)';
     }
 
+    function findRowByDate(workDate) {
+      if (!appState) return null;
+      const list = activeTab === 'week' ? appState.week.rows : appState.month.rows;
+      return list.find((r) => r.workDate === workDate) || null;
+    }
+
+    function createShiftEditRow(opts) {
+      const wrap = document.createElement('div');
+      wrap.className = 'shift-edit-row';
+
+      if (opts.label) {
+        const tag = document.createElement('span');
+        tag.className = 'shift-tag';
+        tag.textContent = opts.label;
+        wrap.appendChild(tag);
+      }
+
+      const inLbl = document.createElement('label');
+      inLbl.style.fontSize = '12.5px';
+      inLbl.textContent = 'In ';
+      const inInp = document.createElement('input');
+      inInp.type = 'time';
+      inInp.value = opts.inVal || '08:00';
+      inLbl.appendChild(inInp);
+      wrap.appendChild(inLbl);
+
+      const outLbl = document.createElement('label');
+      outLbl.style.fontSize = '12.5px';
+      outLbl.textContent = 'Uit ';
+      const outInp = document.createElement('input');
+      outInp.type = 'time';
+      outInp.value = opts.outVal || '17:00';
+      outLbl.appendChild(outInp);
+      wrap.appendChild(outLbl);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn-secondary';
+      saveBtn.textContent = 'Opslaan';
+      saveBtn.addEventListener('click', () => saveShift(opts.workDate, opts.entryId, inInp.value, outInp.value));
+      wrap.appendChild(saveBtn);
+
+      if (opts.canDelete && opts.entryId) {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn-danger';
+        delBtn.textContent = 'Wissen';
+        delBtn.addEventListener('click', () => deleteShiftById(opts.workDate, opts.entryId));
+        wrap.appendChild(delBtn);
+      }
+
+      return wrap;
+    }
+
     function openDayEditor(row) {
       editingDate = row.workDate;
       document.getElementById('editTitle').textContent = 'Aanpassen: ' + row.dayLabel + ' ' + row.dateLabel;
-      document.getElementById('editIn').value = row.clockInLabel || '08:00';
-      document.getElementById('editOut').value = row.clockOutLabel || '17:00';
-      document.getElementById('editDeleteBtn').style.display = row.status === 'EMPTY' ? 'none' : 'inline-flex';
+      const list = document.getElementById('editShiftsList');
+      const footer = document.getElementById('editFooter');
+      list.replaceChildren();
+      footer.replaceChildren();
+
+      const shifts = Array.isArray(row.shifts) ? row.shifts : [];
+      if (shifts.length > 0) {
+        shifts.forEach((s, idx) => {
+          list.appendChild(createShiftEditRow({
+            workDate: row.workDate,
+            entryId: s.id,
+            label: shifts.length > 1 ? ('Shift ' + (idx + 1)) : '',
+            inVal: s.clockInLabel || '08:00',
+            outVal: s.clockOutLabel || '17:00',
+            canDelete: true,
+          }));
+        });
+
+        const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn-secondary';
+        addBtn.textContent = '+ ' + (shifts.length + 1) + 'e shift toevoegen';
+        addBtn.addEventListener('click', () => {
+          addBtn.remove();
+          list.appendChild(createShiftEditRow({
+            workDate: row.workDate,
+            entryId: null,
+            label: 'Shift ' + (shifts.length + 1),
+            inVal: '19:00',
+            outVal: '21:00',
+            canDelete: false,
+          }));
+        });
+        footer.appendChild(addBtn);
+      } else {
+        list.appendChild(createShiftEditRow({
+          workDate: row.workDate,
+          entryId: null,
+          label: '',
+          inVal: '08:00',
+          outVal: '17:00',
+          canDelete: false,
+        }));
+      }
+
       document.getElementById('editPanel').classList.add('open');
     }
 
@@ -314,24 +416,73 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         if (r.status === 'INCOMPLETE') tr.className = 'incomplete';
         tr.addEventListener('click', () => openDayEditor(r));
 
-        const cells = r.status === 'EMPTY'
-          ? [r.dayLabel + ' ' + r.dateLabel, '—', '—', '—', '—']
-          : r.status === 'INCOMPLETE'
-            ? [r.dayLabel + ' ' + r.dateLabel, r.clockInLabel || '—', '?', '—', 'onvolledig']
-            : [r.dayLabel + ' ' + r.dateLabel, r.clockInLabel || '—', r.clockOutLabel || 'bezig', r.status === 'COMPLETED' ? (r.breakMinutes + 'm') : '—', r.status === 'COMPLETED' ? fmtMin(r.netMinutes) : 'bezig'];
+        const shifts = Array.isArray(r.shifts) ? r.shifts : [];
+        const hasMulti = shifts.length > 1;
 
-        cells.forEach((val, idx) => {
-          const td = document.createElement('td');
-          if (idx >= 3) td.className = 'num';
-          if (idx === 4 && r.status === 'COMPLETED') {
-            const b = document.createElement('strong');
-            b.textContent = val;
-            td.appendChild(b);
-          } else {
-            td.textContent = val;
+        // Col 1: Dag
+        const tdDay = document.createElement('td');
+        tdDay.appendChild(document.createTextNode(r.dayLabel + ' ' + r.dateLabel));
+        if (hasMulti) {
+          const badge = document.createElement('span');
+          badge.className = 'shift-badge';
+          badge.textContent = shifts.length + ' shifts';
+          tdDay.appendChild(badge);
+        }
+        tr.appendChild(tdDay);
+
+        // Col 2: In & Col 3: Uit
+        const tdIn = document.createElement('td');
+        const tdOut = document.createElement('td');
+        if (hasMulti) {
+          const inBox = document.createElement('div');
+          inBox.className = 'shift-lines';
+          const outBox = document.createElement('div');
+          outBox.className = 'shift-lines';
+          for (const s of shifts) {
+            const dIn = document.createElement('div');
+            dIn.textContent = s.clockInLabel || '—';
+            inBox.appendChild(dIn);
+            const dOut = document.createElement('div');
+            dOut.textContent = s.clockOutLabel || (s.status === 'OPEN' ? 'bezig' : '?');
+            outBox.appendChild(dOut);
           }
-          tr.appendChild(td);
-        });
+          tdIn.appendChild(inBox);
+          tdOut.appendChild(outBox);
+        } else if (r.status === 'EMPTY') {
+          tdIn.textContent = '—';
+          tdOut.textContent = '—';
+        } else if (r.status === 'INCOMPLETE') {
+          tdIn.textContent = r.clockInLabel || '—';
+          tdOut.textContent = '?';
+        } else {
+          tdIn.textContent = r.clockInLabel || '—';
+          tdOut.textContent = r.clockOutLabel || 'bezig';
+        }
+        tr.appendChild(tdIn);
+        tr.appendChild(tdOut);
+
+        // Col 4: Pauze
+        const tdBreak = document.createElement('td');
+        tdBreak.className = 'num';
+        tdBreak.textContent = r.status === 'COMPLETED' ? (r.breakMinutes + 'm') : '—';
+        tr.appendChild(tdBreak);
+
+        // Col 5: Netto
+        const tdNet = document.createElement('td');
+        tdNet.className = 'num';
+        if (r.status === 'COMPLETED') {
+          const b = document.createElement('strong');
+          b.textContent = fmtMin(r.netMinutes);
+          tdNet.appendChild(b);
+        } else if (r.status === 'EMPTY') {
+          tdNet.textContent = '—';
+        } else if (r.status === 'INCOMPLETE') {
+          tdNet.textContent = 'onvolledig';
+        } else {
+          tdNet.textContent = 'bezig';
+        }
+        tr.appendChild(tdNet);
+
         tbody.appendChild(tr);
       }
 
@@ -446,7 +597,8 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         badge.className = 'badge done';
         badge.innerHTML = '<span class="dot"></span>Uitgeklokt' + (nShifts > 1 ? ' (' + nShifts + ' shifts)' : '');
         timer.textContent = fmtMin(data.today.netMinutes);
-        sub.textContent = data.today.clockInLabel + ' – ' + data.today.clockOutLabel +
+        const timesLabel = data.today.shiftsSummary || (data.today.clockInLabel + ' – ' + data.today.clockOutLabel);
+        sub.textContent = timesLabel +
           ' • bruto ' + fmtMin(data.today.grossMinutes) + ' − ' + data.today.breakMinutes + ' min pauze';
 
         btn.className = 'btn-main btn-in';
@@ -591,46 +743,54 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
       }
     }
 
-    document.getElementById('editSaveBtn').addEventListener('click', async () => {
-      if (!editingDate) return;
-      const clockInHHMM = document.getElementById('editIn').value;
-      const clockOutHHMM = document.getElementById('editOut').value;
+    async function saveShift(workDate, entryId, clockInHHMM, clockOutHHMM) {
       try {
-        const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/day', {
+        const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/shift', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workDate: editingDate, clockInHHMM, clockOutHHMM, month: selectedMonth }),
+          body: JSON.stringify({ entryId, workDate, clockInHHMM, clockOutHHMM, month: selectedMonth }),
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.state) {
-          closeDayEditor();
-          showToast('Dag opgeslagen');
+          showToast('Shift opgeslagen');
           renderState(data.state);
+          const updated = findRowByDate(workDate);
+          if (updated && updated.shifts && updated.shifts.length > 1) {
+            openDayEditor(updated);
+          } else {
+            closeDayEditor();
+          }
         } else {
           showToast(data.error || 'Ongeldige tijden');
         }
       } catch {
         showToast('Netwerkfout');
       }
-    });
+    }
 
-    document.getElementById('editDeleteBtn').addEventListener('click', async () => {
-      if (!editingDate) return;
+    async function deleteShiftById(workDate, entryId) {
       try {
         const q = selectedMonth ? '?month=' + encodeURIComponent(selectedMonth) : '';
-        const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/day/' + encodeURIComponent(editingDate) + q, {
+        const res = await fetch('/api/u/' + encodeURIComponent(TOKEN) + '/shift/' + encodeURIComponent(String(entryId)) + q, {
           method: 'DELETE',
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.state) {
-          closeDayEditor();
-          showToast('Dag gewist');
+          showToast('Shift gewist');
           renderState(data.state);
+          const updated = findRowByDate(workDate);
+          if (updated && updated.shifts && updated.shifts.length > 0) {
+            openDayEditor(updated);
+          } else {
+            closeDayEditor();
+          }
+        } else {
+          showToast(data.error || 'Kon shift niet wissen');
         }
       } catch {
         showToast('Netwerkfout');
       }
-    });
+    }
 
     document.getElementById('editCancelBtn').addEventListener('click', closeDayEditor);
 

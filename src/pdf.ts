@@ -183,6 +183,9 @@ export function buildMonthReportPdf(
             { color: '#b91c1c', bold: true }
           );
         } else {
+          const noteParts: string[] = [];
+          if (row.shiftSummary) noteParts.push(`Shifts: ${row.shiftSummary}`);
+          if (row.note) noteParts.push(`* ${row.note}`);
           drawTableRow(
             doc,
             dy,
@@ -194,7 +197,7 @@ export function buildMonthReportPdf(
               formatMinutes(row.grossMinutes),
               formatMinutes(row.breakMinutes),
               formatMinutes(row.netMinutes),
-              row.note ? `* ${row.note}` : ''
+              noteParts.join(' ')
             )
           );
         }

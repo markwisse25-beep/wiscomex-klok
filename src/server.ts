@@ -142,6 +142,12 @@ async function buildEmployeeState(
       priorCompletedBreakMinutes: completedTodayCalc.breakMinutes,
       priorGapsMinutes: completedGapsToday,
       shiftCount: sortedCompleted.length + (openEntry ? 1 : 0),
+      shiftsSummary:
+        sortedCompleted.length > 1
+          ? sortedCompleted
+              .map((e) => `${formatTimeHHMM(e.clock_in_at, config.timezone)}–${formatTimeHHMM(e.clock_out_at, config.timezone)}`)
+              .join(' + ')
+          : null,
     },
     incompleteEntries: bundle.incompleteEntries.map((e) => ({
       id: e.id,
@@ -311,6 +317,53 @@ export function createApp(deps: ServerDeps): express.Express {
       return;
     }
     await db.deleteDayEntries(emp.id, workDate);
+    const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
+    const state = await buildEmployeeState(deps, emp, monthParam);
+    res.json({ ok: true, state });
+  });
+
+  app.post('/api/u/:token/shift', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
+    if (!emp) {
+      res.status(404).json({ error: 'Niet gevonden' });
+      return;
+    }
+    try {
+      const { entryId, workDate, clockInHHMM, clockOutHHMM, note, month } = (req.body ?? {}) as {
+        entryId?: number | null;
+        workDate?: string;
+        clockInHHMM?: string;
+        clockOutHHMM?: string;
+        note?: string;
+        month?: string;
+      };
+      const entry = await db.saveShiftManual({
+        userId: emp.id,
+        entryId: entryId ? Number(entryId) : null,
+        workDate: String(workDate ?? ''),
+        clockInHHMM: String(clockInHHMM ?? ''),
+        clockOutHHMM: String(clockOutHHMM ?? ''),
+        note,
+      });
+      const state = await buildEmployeeState(deps, emp, month);
+      res.json({ ok: true, entry, state });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Fout' });
+    }
+  });
+
+  app.delete('/api/u/:token/shift/:entryId', async (req: Request, res: Response) => {
+    const emp = await db.getEmployeeByToken(String(req.params.token));
+    if (!emp) {
+      res.status(404).json({ error: 'Niet gevonden' });
+      return;
+    }
+    const entryId = Number(req.params.entryId);
+    if (!Number.isInteger(entryId) || entryId <= 0) {
+      res.status(400).json({ error: 'Ongeldige shift' });
+      return;
+    }
+    await db.deleteShift(emp.id, entryId);
     const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
     const state = await buildEmployeeState(deps, emp, monthParam);
     res.json({ ok: true, state });
