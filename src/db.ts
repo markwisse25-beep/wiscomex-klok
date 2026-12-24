@@ -636,8 +636,9 @@ export class KlokDb {
     entryId?: number | null;
     workDate: string;
     clockInHHMM: string;
-    clockOutHHMM: string;
+    clockOutHHMM?: string | null;
     note?: string;
+    nowIso?: string;
   }): Promise<TimeEntryRecord> {
     const emp = await this.getEmployeeById(input.userId);
     if (!emp) throw new Error('Medewerker niet gevonden');
@@ -648,42 +649,128 @@ export class KlokDb {
     }
 
     const inTime = parseHHMM(input.clockInHHMM);
-    const outTime = parseHHMM(input.clockOutHHMM);
     const startDt = dayDt.set({ hour: inTime.hour, minute: inTime.minute, second: 0, millisecond: 0 });
-    const endDt = dayDt.set({ hour: outTime.hour, minute: outTime.minute, second: 0, millisecond: 0 });
-    if (endDt <= startDt) throw new Error('Uitkloktijd moet na de inkloktijd liggen');
-
     const startIso = startDt.toISO()!;
-    const endIso = endDt.toISO()!;
-    const calc = calcShiftMinutes(startIso, endIso, {
-      breakThresholdMin: emp.break_threshold_min,
-      breakDurationMin: emp.break_duration_min,
-    });
+    const clockOutRaw = (input.clockOutHHMM ?? '').trim();
     const cleanNote = (input.note ?? 'Aangepast').trim() || null;
 
+    if (clockOutRaw === '') {
+      await this.sweepStaleEntries(input.nowIso);
+    }
+
+    let existing: TimeEntryRecord | null = null;
     if (input.entryId) {
-      const existing = await this.queryOne<TimeEntryRecord>(
+      existing = await this.queryOne<TimeEntryRecord>(
         'SELECT * FROM time_entries WHERE id = ? AND user_id = ?',
         [input.entryId, input.userId]
       );
       if (!existing) throw new Error('Shift niet gevonden');
-      await this.client.execute({
-        sql: `UPDATE time_entries
-              SET clock_in_at = ?, clock_out_at = ?, break_minutes = ?, break_overridden = 0, status = 'COMPLETED', note = ?
-              WHERE id = ? AND user_id = ?`,
-        args: [startIso, endIso, calc.breakMinutes, cleanNote, input.entryId, input.userId],
-      });
-      return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [input.entryId]))!;
+      if (existing.work_date !== input.workDate) throw new Error('Datum komt niet overeen met shift');
     }
 
-    const res = await this.client.execute({
-      sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
-            VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?)`,
-      args: [input.userId, input.workDate, startIso, endIso, calc.breakMinutes, cleanNote],
-    });
-    return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
-      Number(res.lastInsertRowid),
-    ]))!;
+    if (clockOutRaw !== '') {
+      const outTime = parseHHMM(clockOutRaw);
+      const endDt = dayDt.set({ hour: outTime.hour, minute: outTime.minute, second: 0, millisecond: 0 });
+      if (endDt <= startDt) throw new Error('Uitkloktijd moet na de inkloktijd liggen');
+
+      const endIso = endDt.toISO()!;
+      const calc = calcShiftMinutes(startIso, endIso, {
+        breakThresholdMin: emp.break_threshold_min,
+        breakDurationMin: emp.break_duration_min,
+      });
+
+      if (existing) {
+        await this.client.execute({
+          sql: `UPDATE time_entries
+                SET clock_in_at = ?, clock_out_at = ?, break_minutes = ?, break_overridden = 0, status = 'COMPLETED', note = ?
+                WHERE id = ? AND user_id = ?`,
+          args: [startIso, endIso, calc.breakMinutes, cleanNote, existing.id, input.userId],
+        });
+        return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [existing.id]))!;
+      }
+
+      const res = await this.client.execute({
+        sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, status, note)
+              VALUES (?, ?, ?, ?, ?, 'COMPLETED', ?)`,
+        args: [input.userId, input.workDate, startIso, endIso, calc.breakMinutes, cleanNote],
+      });
+      return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+        Number(res.lastInsertRowid),
+      ]))!;
+    }
+
+    // Pad B: geen uitkloktijd meegegeven
+    const now = nowInTz(this.timezone, input.nowIso);
+    const isToday = input.workDate === now.toISODate();
+
+    if (existing) {
+      if (existing.status === 'INCOMPLETE' && !isToday) {
+        await this.client.execute({
+          sql: `UPDATE time_entries
+                SET clock_in_at = ?, clock_out_at = NULL, break_minutes = NULL, break_overridden = 0, status = 'INCOMPLETE', note = ?
+                WHERE id = ? AND user_id = ?`,
+          args: [startIso, cleanNote, existing.id, input.userId],
+        });
+        return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [existing.id]))!;
+      }
+
+      if (!isToday) {
+        throw new Error('Vul een uitkloktijd in');
+      }
+
+      const open = await this.getOpenEntry(input.userId);
+      if (open && open.id !== existing.id) {
+        throw new Error('Je hebt al een lopende shift — vul een uitkloktijd in');
+      }
+      if (now.diff(startDt, 'minutes').minutes > MAX_OPEN_SHIFT_MINUTES) {
+        throw new Error('Open shift mag maximaal 14 uur oud zijn — vul een uitkloktijd in');
+      }
+
+      try {
+        await this.client.execute({
+          sql: `UPDATE time_entries
+                SET clock_in_at = ?, clock_out_at = NULL, break_minutes = NULL, break_overridden = 0, status = 'OPEN', note = ?
+                WHERE id = ? AND user_id = ?`,
+          args: [startIso, cleanNote, existing.id, input.userId],
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/UNIQUE|constraint/i.test(msg)) {
+          throw new Error('Je hebt al een lopende shift — vul een uitkloktijd in');
+        }
+        throw err;
+      }
+      return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [existing.id]))!;
+    }
+
+    if (!isToday) {
+      throw new Error('Vul een uitkloktijd in');
+    }
+
+    const open = await this.getOpenEntry(input.userId);
+    if (open) {
+      throw new Error('Je hebt al een lopende shift — vul een uitkloktijd in');
+    }
+    if (now.diff(startDt, 'minutes').minutes > MAX_OPEN_SHIFT_MINUTES) {
+      throw new Error('Open shift mag maximaal 14 uur oud zijn — vul een uitkloktijd in');
+    }
+
+    try {
+      const res = await this.client.execute({
+        sql: `INSERT INTO time_entries(user_id, work_date, clock_in_at, clock_out_at, break_minutes, break_overridden, status, note)
+              VALUES (?, ?, ?, NULL, NULL, 0, 'OPEN', ?)`,
+        args: [input.userId, input.workDate, startIso, cleanNote],
+      });
+      return (await this.queryOne<TimeEntryRecord>('SELECT * FROM time_entries WHERE id = ?', [
+        Number(res.lastInsertRowid),
+      ]))!;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE|constraint/i.test(msg)) {
+        throw new Error('Je hebt al een lopende shift — vul een uitkloktijd in');
+      }
+      throw err;
+    }
   }
 
   /** Delete one specific shift by id (leaves other shifts on the same day intact) */

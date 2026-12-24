@@ -264,9 +264,12 @@ describe('3. Productie-guards & views JS-syntax', () => {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('clock en admin HTML bevatten geldige JS (ook met apostrof in naam)', () => {
+  it('clock en admin HTML bevatten geldige JS (ook met apostrof in naam) en zetten open Uit niet op 17:00', () => {
+    const clockHtml = renderClockHtml({ employeeName: "Mark O'Test", token: 'mark-abc' });
+    assert.ok(!clockHtml.includes("s.clockOutLabel || '17:00'"));
+    assert.ok(!clockHtml.includes("opts.outVal || '17:00'"));
     for (const html of [
-      renderClockHtml({ employeeName: "Mark O'Test", token: 'mark-abc' }),
+      clockHtml,
       renderAdminHtml({ adminToken: 'adm-123', defaultMonth: '2026-12' }),
     ]) {
       const m = html.match(/<script>([\s\S]*?)<\/script>/);
@@ -404,6 +407,146 @@ describe('4. Express API: Mark/Andries scheiding, dag-bewerking, mailto & cron-s
     assert.equal(rowAfterDel.shifts.length, 1);
     assert.equal(rowAfterDel.shifts[0].id, id1);
     assert.equal(rowAfterDel.netMinutes, 480);
+  });
+  it('open shift aanpassen zonder uitkloktijd behoudt CLOCKED_IN en werkt clockInLabel bij', async () => {
+    await post(`/api/u/${ctx.mark.token}/clock-in`);
+    const st: any = await (await fetch(`${base}/api/u/${ctx.mark.token}/state`)).json();
+    const openId = st.openEntry.id;
+    const todayIso = st.todayIso;
+
+    const editRes: any = await (await post(`/api/u/${ctx.mark.token}/shift`, {
+      entryId: openId,
+      workDate: todayIso,
+      clockInHHMM: '08:15',
+      clockOutHHMM: '',
+    })).json();
+    assert.equal(editRes.ok, true);
+    assert.equal(editRes.state.status, 'CLOCKED_IN');
+    assert.equal(editRes.state.today.clockInLabel, '08:15');
+    assert.equal(editRes.state.openEntry.clock_out_at, null);
+
+    await post(`/api/u/${ctx.mark.token}/clock-out`);
+  });
+
+  it('saveShiftManual: optionele uitkloktijd voor open, afgeronde en onvolledige shifts', async () => {
+    const today = '2026-12-24';
+    const nowAt10 = '2026-12-24T10:00:00+01:00';
+    const nowAt0757 = '2026-12-24T07:57:00+01:00';
+
+    // 1. Nieuwe shift vandaag zonder uitkloktijd -> OPEN (ook als starttijd iets na nu ligt)
+    const createdOpen = await ctx.db.saveShiftManual({
+      userId: ctx.mark.id,
+      workDate: today,
+      clockInHHMM: '08:00',
+      clockOutHHMM: '',
+      nowIso: nowAt0757,
+    });
+    assert.equal(createdOpen.status, 'OPEN');
+    assert.equal(createdOpen.clock_out_at, null);
+
+    // 2e open shift vandaag zonder uitkloktijd wordt geweigerd
+    await assert.rejects(
+      () =>
+        ctx.db.saveShiftManual({
+          userId: ctx.mark.id,
+          workDate: today,
+          clockInHHMM: '09:00',
+          clockOutHHMM: '',
+          nowIso: nowAt10,
+        }),
+      /lopende shift/
+    );
+
+    // 2. Bestaande OPEN shift vandaag aanpassen met lege uitkloktijd -> blijft OPEN
+    const updatedOpen = await ctx.db.saveShiftManual({
+      userId: ctx.mark.id,
+      entryId: createdOpen.id,
+      workDate: today,
+      clockInHHMM: '08:10',
+      clockOutHHMM: '',
+      nowIso: nowAt10,
+    });
+    assert.equal(updatedOpen.status, 'OPEN');
+    assert.equal(updatedOpen.clock_out_at, null);
+    assert.ok(updatedOpen.clock_in_at.includes('T08:10:00'));
+
+    // 3. Bestaande OPEN shift vandaag aanpassen mét uitkloktijd -> COMPLETED met pauze
+    const completedToday = await ctx.db.saveShiftManual({
+      userId: ctx.mark.id,
+      entryId: createdOpen.id,
+      workDate: today,
+      clockInHHMM: '08:00',
+      clockOutHHMM: '17:00',
+      nowIso: nowAt10,
+    });
+    assert.equal(completedToday.status, 'COMPLETED');
+    assert.equal(completedToday.break_minutes, 60);
+
+    // 4. Bestaande COMPLETED shift vandaag leegmaken -> wordt weer OPEN
+    const reopened = await ctx.db.saveShiftManual({
+      userId: ctx.mark.id,
+      entryId: createdOpen.id,
+      workDate: today,
+      clockInHHMM: '08:05',
+      clockOutHHMM: '',
+      nowIso: nowAt10,
+    });
+    assert.equal(reopened.status, 'OPEN');
+    assert.equal(reopened.clock_out_at, null);
+    assert.equal(reopened.break_minutes, null);
+
+    // 5. Eerdere dag zonder uitkloktijd weigert (nieuwe en COMPLETED)
+    await assert.rejects(
+      () =>
+        ctx.db.saveShiftManual({
+          userId: ctx.mark.id,
+          workDate: '2026-12-23',
+          clockInHHMM: '08:00',
+          clockOutHHMM: '',
+          nowIso: nowAt10,
+        }),
+      /uitkloktijd/
+    );
+    const pastCompleted = await addDay(ctx.db, ctx.mark.id, '2026-12-22', '08:00', '17:00');
+    await assert.rejects(
+      () =>
+        ctx.db.saveShiftManual({
+          userId: ctx.mark.id,
+          entryId: pastCompleted.id,
+          workDate: '2026-12-22',
+          clockInHHMM: '08:30',
+          clockOutHHMM: '',
+          nowIso: nowAt10,
+        }),
+      /uitkloktijd/
+    );
+
+    // 6. INCOMPLETE shift op eerdere dag met lege uitkloktijd -> werkt inkloktijd bij en blijft INCOMPLETE
+    const inc = await ctx.db.insertCompletedEntryForTest({
+      userId: ctx.mark.id,
+      workDate: '2026-12-21',
+      clockInIso: '2026-12-21T08:00:00+01:00',
+      clockOutIso: '2026-12-21T17:00:00+01:00',
+      status: 'INCOMPLETE',
+    });
+    await ctx.db.client.execute({
+      sql: 'UPDATE time_entries SET clock_out_at = NULL, break_minutes = NULL WHERE id = ?',
+      args: [inc.id],
+    });
+    const fixedIncIn = await ctx.db.saveShiftManual({
+      userId: ctx.mark.id,
+      entryId: inc.id,
+      workDate: '2026-12-21',
+      clockInHHMM: '08:15',
+      clockOutHHMM: '',
+      nowIso: nowAt10,
+    });
+    assert.equal(fixedIncIn.status, 'INCOMPLETE');
+    assert.equal(fixedIncIn.clock_out_at, null);
+    assert.ok(fixedIncIn.clock_in_at.includes('T08:15:00'));
+
+    // Cleanup open shift from mark
+    await ctx.db.deleteShift(ctx.mark.id, createdOpen.id);
   });
 });
 

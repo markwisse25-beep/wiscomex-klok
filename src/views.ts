@@ -321,9 +321,29 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
       outLbl.textContent = 'Uit ';
       const outInp = document.createElement('input');
       outInp.type = 'time';
-      outInp.value = opts.outVal || '17:00';
+      outInp.value = typeof opts.outVal === 'string' ? opts.outVal : '';
       outLbl.appendChild(outInp);
       wrap.appendChild(outLbl);
+
+      if (opts.allowEmptyOut) {
+        const clearOutBtn = document.createElement('button');
+        clearOutBtn.type = 'button';
+        clearOutBtn.className = 'link-btn';
+        clearOutBtn.title = 'Uitkloktijd leegmaken';
+        clearOutBtn.textContent = 'Leeg';
+        clearOutBtn.style.padding = '2px 4px';
+        const syncClearBtn = () => {
+          clearOutBtn.style.display = outInp.value ? 'inline' : 'none';
+        };
+        syncClearBtn();
+        outInp.addEventListener('input', syncClearBtn);
+        outInp.addEventListener('change', syncClearBtn);
+        clearOutBtn.addEventListener('click', () => {
+          outInp.value = '';
+          syncClearBtn();
+        });
+        wrap.appendChild(clearOutBtn);
+      }
 
       const saveBtn = document.createElement('button');
       saveBtn.type = 'button';
@@ -353,6 +373,8 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
       footer.replaceChildren();
 
       const shifts = Array.isArray(row.shifts) ? row.shifts : [];
+      const isToday = Boolean(appState && row.workDate === appState.todayIso);
+      const hasOpenShift = shifts.some((s) => s.status === 'OPEN');
       if (shifts.length > 0) {
         shifts.forEach((s, idx) => {
           list.appendChild(createShiftEditRow({
@@ -360,7 +382,8 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
             entryId: s.id,
             label: shifts.length > 1 ? ('Shift ' + (idx + 1)) : '',
             inVal: s.clockInLabel || '08:00',
-            outVal: s.clockOutLabel || '17:00',
+            outVal: s.clockOutLabel || '',
+            allowEmptyOut: (isToday && (!hasOpenShift || s.status === 'OPEN')) || s.status === 'INCOMPLETE',
             canDelete: true,
           }));
         });
@@ -370,13 +393,15 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         addBtn.className = 'btn-secondary';
         addBtn.textContent = '+ ' + (shifts.length + 1) + 'e shift toevoegen';
         addBtn.addEventListener('click', () => {
+          const canNewStayOpen = isToday && !hasOpenShift;
           addBtn.remove();
           list.appendChild(createShiftEditRow({
             workDate: row.workDate,
             entryId: null,
             label: 'Shift ' + (shifts.length + 1),
             inVal: '19:00',
-            outVal: '21:00',
+            outVal: canNewStayOpen ? '' : '21:00',
+            allowEmptyOut: canNewStayOpen,
             canDelete: false,
           }));
         });
@@ -387,9 +412,19 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
           entryId: null,
           label: '',
           inVal: '08:00',
-          outVal: '17:00',
+          outVal: isToday ? '' : '17:00',
+          allowEmptyOut: isToday,
           canDelete: false,
         }));
+      }
+
+      if (isToday) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.style.marginTop = '4px';
+        hint.style.width = '100%';
+        hint.textContent = 'Laat Uit leeg om ingeklokt te blijven (alleen inkloktijd aanpassen).';
+        footer.appendChild(hint);
       }
 
       document.getElementById('editPanel').classList.add('open');
@@ -753,6 +788,7 @@ export function renderClockHtml(opts: { employeeName: string; token: string }): 
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.state) {
           showToast('Shift opgeslagen');
+          lastRefreshAt = Date.now();
           renderState(data.state);
           const updated = findRowByDate(workDate);
           if (updated && updated.shifts && updated.shifts.length > 1) {

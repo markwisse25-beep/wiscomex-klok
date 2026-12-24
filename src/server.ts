@@ -101,7 +101,11 @@ async function buildEmployeeState(
 
   if (openEntry) {
     status = 'CLOCKED_IN';
-    clockInLabel = formatTimeHHMM(sortedCompleted[0]?.clock_in_at ?? openEntry.clock_in_at, config.timezone);
+    const earliestIn =
+      sortedCompleted[0] && sortedCompleted[0].clock_in_at < openEntry.clock_in_at
+        ? sortedCompleted[0].clock_in_at
+        : openEntry.clock_in_at;
+    clockInLabel = formatTimeHHMM(earliestIn, config.timezone);
   } else if (sortedCompleted.length > 0) {
     status = 'CLOCKED_OUT';
     clockInLabel = formatTimeHHMM(sortedCompleted[0].clock_in_at, config.timezone);
@@ -333,7 +337,7 @@ export function createApp(deps: ServerDeps): express.Express {
         entryId?: number | null;
         workDate?: string;
         clockInHHMM?: string;
-        clockOutHHMM?: string;
+        clockOutHHMM?: string | null;
         note?: string;
         month?: string;
       };
@@ -342,7 +346,7 @@ export function createApp(deps: ServerDeps): express.Express {
         entryId: entryId ? Number(entryId) : null,
         workDate: String(workDate ?? ''),
         clockInHHMM: String(clockInHHMM ?? ''),
-        clockOutHHMM: String(clockOutHHMM ?? ''),
+        clockOutHHMM: clockOutHHMM == null ? '' : String(clockOutHHMM),
         note,
       });
       const state = await buildEmployeeState(deps, emp, month);
